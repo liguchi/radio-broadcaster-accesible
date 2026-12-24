@@ -18,10 +18,12 @@ class AppConfig:
         "mic_volume": 100,
         "monitor_volume": 80,
         "monitor_mic": False,  # Evita acople de micrófono en auriculares por defecto
-        # Atenuación automática (Auto-Ducking)
+        # Atenuación automática (Auto-Ducking) y Modo Karaoke
         "ducking_enabled": True,
         "ducking_level": 25,  # La música baja al 25% al hablar
         "ducking_speed_ms": 150,
+        "karaoke_enabled": False,
+        "karaoke_level": 15,  # La música baja al 15% para cantar encima
         # Dispositivos de audio
         "input_device": None,   # Nombre o ID del dispositivo de micrófono
         "output_device": None,  # Nombre o ID del dispositivo de salida/monitoreo
@@ -53,6 +55,8 @@ class AppConfig:
         "last_playlist_folder": "",
         # Efectos de micrófono
         "mic_effects": {
+            "gain_enabled": False,
+            "gain_db": 0.0,
             "eq_enabled": False,
             "eq_low_db": 0.0,
             "eq_mid_db": 0.0,
@@ -61,9 +65,15 @@ class AppConfig:
             "comp_threshold_db": -18.0,
             "comp_ratio": 4.0,
             "comp_makeup_db": 4.0,
+            "delay_enabled": False,
+            "delay_time_ms": 250.0,
+            "delay_feedback": 0.35,
+            "delay_mix": 0.25,
             "reverb_enabled": False,
             "reverb_mix": 0.25,
             "reverb_decay": 0.45,
+            "limiter_enabled": False,
+            "limiter_ceiling_db": -1.0,
         },
         # Botonera de efectos / samples
         "soundboard_volume": 90,
@@ -121,6 +131,23 @@ class AppConfig:
         self.data[key] = value
         if auto_save:
             self.save()
+
+    def export_profile(self, filepath: str) -> None:
+        """Exporta toda la configuración actual a un archivo JSON de perfil."""
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=4, ensure_ascii=False)
+
+    def import_profile(self, filepath: str) -> None:
+        """Importa un perfil de configuración desde un archivo JSON y lo guarda."""
+        with open(filepath, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("El archivo de perfil no tiene un formato JSON válido.")
+        merged = self.DEFAULT_CONFIG.copy()
+        for k, v in loaded.items():
+            merged[k] = v
+        self.data = merged
+        self.save()
 
 
 _CONFIG_INSTANCE = None

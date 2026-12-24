@@ -585,9 +585,11 @@ class AudioEngine:
         self.monitor_volume: float = self.config.get("monitor_volume", 80) / 100.0
         self.monitor_mic: bool = self.config.get("monitor_mic", False)
 
-        # Atenuación automática (Auto-Ducking)
+        # Atenuación automática (Auto-Ducking) y Modo Karaoke
         self.ducking_enabled: bool = self.config.get("ducking_enabled", True)
         self.ducking_level: float = self.config.get("ducking_level", 25) / 100.0
+        self.karaoke_enabled: bool = self.config.get("karaoke_enabled", False)
+        self.karaoke_level: float = self.config.get("karaoke_level", 15) / 100.0
         self._current_duck_factor: float = 1.0
 
         # Monitoreo local y reloj de audio
@@ -682,8 +684,13 @@ class AudioEngine:
         if self.mic.is_mic_open:
             mic_chunk = self.mic_effects.process(mic_chunk)
 
-        # 2. Calcular atenuación automática suave (Ducking)
-        target_duck = self.ducking_level if (self.mic.is_mic_open and self.ducking_enabled) else 1.0
+        # 2. Calcular atenuación automática suave (Karaoke o Ducking)
+        if self.karaoke_enabled:
+            target_duck = self.karaoke_level
+        elif self.mic.is_mic_open and self.ducking_enabled:
+            target_duck = self.ducking_level
+        else:
+            target_duck = 1.0
         self._current_duck_factor += (target_duck - self._current_duck_factor) * 0.15
 
         effective_music_gain = self.music_volume * self._current_duck_factor
@@ -800,6 +807,10 @@ class AudioEngine:
         clamped = max(0, min(100, int(percent)))
         self.tandas_volume = clamped / 100.0
         self.config.set("tandas_volume", clamped)
+
+    def set_karaoke(self, enabled: bool) -> None:
+        self.karaoke_enabled = bool(enabled)
+        self.config.set("karaoke_enabled", self.karaoke_enabled)
 
     def set_soundboard_volume(self, percent: int) -> None:
         clamped = max(0, min(100, percent))

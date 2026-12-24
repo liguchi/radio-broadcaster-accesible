@@ -16,6 +16,9 @@ class MicEffectsProcessor:
         self._lock = threading.Lock()
 
         # Configuración por defecto
+        self.gain_enabled: bool = False
+        self.gain_db: float = 0.0              # -12 a +24 dB
+
         self.eq_enabled: bool = False
         self.eq_low_db: float = 0.0    # -12 a +12 dB
         self.eq_mid_db: float = 0.0    # -12 a +12 dB
@@ -26,17 +29,31 @@ class MicEffectsProcessor:
         self.comp_ratio: float = 4.0           # 1.0 a 12.0
         self.comp_makeup_db: float = 4.0       # 0 a 18 dB
 
+        self.delay_enabled: bool = False
+        self.delay_time_ms: float = 250.0      # 50 a 1000 ms
+        self.delay_feedback: float = 0.35      # 0.0 a 0.85
+        self.delay_mix: float = 0.25           # 0.0 a 1.0
+
         self.reverb_enabled: bool = False
         self.reverb_mix: float = 0.25          # 0.0 a 1.0
         self.reverb_decay: float = 0.45        # 0.1 a 0.85
+
+        self.limiter_enabled: bool = False
+        self.limiter_ceiling_db: float = -1.0  # -12 a 0 dB
 
         # Estado interno de filtros EQ (2 canales)
         self._lp_state = np.zeros(2, dtype=np.float32)
         self._hp_state = np.zeros(2, dtype=np.float32)
         self._hp_prev_in = np.zeros(2, dtype=np.float32)
 
-        # Estado interno del compresor
+        # Estado interno del compresor y limitador
         self._comp_env: float = 0.0
+        self._lim_env: float = 0.0
+
+        # Buffer circular para delay (máx 1.2s)
+        self._dly_buf_len = int(self.sample_rate * 1.2)
+        self._dly_buf = np.zeros((self._dly_buf_len, 2), dtype=np.float32)
+        self._dly_pos: int = 0
 
         # Buffer circular para reverb multi-tap (máx ~0.5s)
         self._rev_buf_len = int(self.sample_rate * 0.5)
@@ -53,6 +70,9 @@ class MicEffectsProcessor:
     def load_settings(self, cfg: Dict[str, Any]) -> None:
         """Carga parámetros desde un diccionario de configuración."""
         with self._lock:
+            self.gain_enabled = bool(cfg.get("gain_enabled", False))
+            self.gain_db = float(np.clip(cfg.get("gain_db", 0.0), -12.0, 24.0))
+
             self.eq_enabled = bool(cfg.get("eq_enabled", False))
             self.eq_low_db = float(cfg.get("eq_low_db", 0.0))
             self.eq_mid_db = float(cfg.get("eq_mid_db", 0.0))
@@ -63,14 +83,24 @@ class MicEffectsProcessor:
             self.comp_ratio = max(1.0, float(cfg.get("comp_ratio", 4.0)))
             self.comp_makeup_db = float(cfg.get("comp_makeup_db", 4.0))
 
+            self.delay_enabled = bool(cfg.get("delay_enabled", False))
+            self.delay_time_ms = float(np.clip(cfg.get("delay_time_ms", 250.0), 50.0, 1000.0))
+            self.delay_feedback = float(np.clip(cfg.get("delay_feedback", 0.35), 0.0, 0.85))
+            self.delay_mix = float(np.clip(cfg.get("delay_mix", 0.25), 0.0, 1.0))
+
             self.reverb_enabled = bool(cfg.get("reverb_enabled", False))
             self.reverb_mix = float(np.clip(cfg.get("reverb_mix", 0.25), 0.0, 1.0))
             self.reverb_decay = float(np.clip(cfg.get("reverb_decay", 0.45), 0.05, 0.85))
+
+            self.limiter_enabled = bool(cfg.get("limiter_enabled", False))
+            self.limiter_ceiling_db = float(np.clip(cfg.get("limiter_ceiling_db", -1.0), -12.0, 0.0))
 
     def get_settings(self) -> Dict[str, Any]:
         """Devuelve la configuración actual como diccionario."""
         with self._lock:
             return {
+                "gain_enabled": self.gain_enabled,
+                "gain_db": self.gain_db,
                 "eq_enabled": self.eq_enabled,
                 "eq_low_db": self.eq_low_db,
                 "eq_mid_db": self.eq_mid_db,
@@ -79,21 +109,37 @@ class MicEffectsProcessor:
                 "comp_threshold_db": self.comp_threshold_db,
                 "comp_ratio": self.comp_ratio,
                 "comp_makeup_db": self.comp_makeup_db,
+                "delay_enabled": self.delay_enabled,
+                "delay_time_ms": self.delay_time_ms,
+                "delay_feedback": self.delay_feedback,
+                "delay_mix": self.delay_mix,
                 "reverb_enabled": self.reverb_enabled,
                 "reverb_mix": self.reverb_mix,
                 "reverb_decay": self.reverb_decay,
+                "limiter_enabled": self.limiter_enabled,
+                "limiter_ceiling_db": self.limiter_ceiling_db,
             }
 
     def process(self, chunk: np.ndarray) -> np.ndarray:
-        """Aplica EQ -> Compresor -> Reverb al bloque de audio."""
+        """Aplica Ganancia -> EQ -> Compresor -> Delay -> Reverb -> Limitador al bloque de audio."""
         if chunk.size == 0:
             return chunk
 
         with self._lock:
-            if not (self.eq_enabled or self.comp_enabled or self.reverb_enabled):
+            if not (
+                self.gain_enabled
+                or self.eq_enabled
+                or self.comp_enabled
+                or self.delay_enabled
+                or self.reverb_enabled
+                or self.limiter_enabled
+            ):
                 return chunk
 
             out = chunk.astype(np.float32, copy=True)
+
+            if self.gain_enabled:
+                out *= 10.0 ** (self.gain_db / 20.0)
 
             if self.eq_enabled:
                 out = self._apply_eq(out)
@@ -101,8 +147,14 @@ class MicEffectsProcessor:
             if self.comp_enabled:
                 out = self._apply_compressor(out)
 
+            if self.delay_enabled:
+                out = self._apply_delay(out)
+
             if self.reverb_enabled:
                 out = self._apply_reverb(out)
+
+            if self.limiter_enabled:
+                out = self._apply_limiter(out)
 
             return np.clip(out, -1.0, 1.0)
 
@@ -196,3 +248,50 @@ class MicEffectsProcessor:
 
         self._rev_pos = pos
         return data * (1.0 - mix) + wet * mix
+
+    def _apply_delay(self, data: np.ndarray) -> np.ndarray:
+        """Delay estéreo con tiempo en ms, feedback y mezcla."""
+        n = data.shape[0]
+        buf = self._dly_buf
+        buf_len = self._dly_buf_len
+        pos = self._dly_pos
+        delay_samples = max(1, min(buf_len - 1, int(self.sample_rate * self.delay_time_ms / 1000.0)))
+        fb = self.delay_feedback
+        mix = self.delay_mix
+
+        wet = np.empty_like(data)
+        for i in range(n):
+            r_pos = (pos - delay_samples) % buf_len
+            delayed = buf[r_pos]
+            buf[pos] = data[i] + delayed * fb
+            wet[i] = delayed
+            pos = (pos + 1) % buf_len
+
+        self._dly_pos = pos
+        return data * (1.0 - mix) + wet * mix
+
+    def _apply_limiter(self, data: np.ndarray) -> np.ndarray:
+        """Limitador de picos con ataque ultrarrápido para evitar saturación."""
+        ceiling_lin = 10.0 ** (self.limiter_ceiling_db / 20.0)
+        att = 0.25
+        rel = 0.002
+
+        env = self._lim_env
+        n = data.shape[0]
+        gains = np.empty(n, dtype=np.float32)
+        mono_abs = np.max(np.abs(data), axis=1)
+
+        for i in range(n):
+            level = float(mono_abs[i])
+            if level > env:
+                env += att * (level - env)
+            else:
+                env += rel * (level - env)
+
+            if env > ceiling_lin and env > 1e-6:
+                gains[i] = ceiling_lin / env
+            else:
+                gains[i] = 1.0
+
+        self._lim_env = env
+        return np.clip(data * gains[:, np.newaxis], -ceiling_lin, ceiling_lin)

@@ -41,6 +41,9 @@ ID_VOL_MON_UP = 2018
 ID_VOL_MON_DOWN = 2019
 ID_SHARE_URL = 2020
 ID_MIC_EFFECTS = 2021
+ID_KARAOKE = 2022
+ID_EXPORT_PROFILE = 2023
+ID_IMPORT_PROFILE = 2024
 ID_SOUNDBOARD_BASE = 3000
 
 
@@ -129,8 +132,13 @@ class MainFrame(wx.Frame):
         self.chk_mon_mic.SetValue(self.config.get("monitor_mic", False))
         setup_accessible_control(self.chk_mon_mic, "Escuchar micrófono en auriculares", "Desactivado por defecto para evitar retroalimentación en auriculares.")
 
+        self.chk_karaoke = wx.CheckBox(box_stream, ID_KARAOKE, label="Modo &Karaoke (Ctrl+K)")
+        self.chk_karaoke.SetValue(self.config.get("karaoke_enabled", False))
+        setup_accessible_control(self.chk_karaoke, "Modo Karaoke", "Baja el volumen de la pista para cantar encima con los efectos del micrófono.")
+
         row_opts.Add(self.chk_ducking, 0, wx.RIGHT, 15)
-        row_opts.Add(self.chk_mon_mic, 0)
+        row_opts.Add(self.chk_mon_mic, 0, wx.RIGHT, 15)
+        row_opts.Add(self.chk_karaoke, 0)
         sizer_stream.Add(row_opts, 0, wx.ALL, 5)
 
         # Etiqueta de URL de transmisión y botón para compartir
@@ -259,7 +267,8 @@ class MainFrame(wx.Frame):
         # -------------------------------------------------------------
         self.btn_broadcast.Bind(wx.EVT_BUTTON, self.OnToggleBroadcast)
         self.btn_mic.Bind(wx.EVT_BUTTON, self.OnToggleMic)
-        self.btn_mic_effects.Bind(wx.EVT_BUTTON, self.OnMicEffects)
+        self.chk_karaoke.Bind(wx.EVT_CHECKBOX, self.OnToggleKaraoke)
+        self.Bind(wx.EVT_MENU, self.OnToggleKaraoke, id=ID_KARAOKE)
         self.btn_share_url.Bind(wx.EVT_BUTTON, self.OnShareUrl)
         self.chk_ducking.Bind(wx.EVT_CHECKBOX, self.OnToggleDucking)
         self.chk_mon_mic.Bind(wx.EVT_CHECKBOX, self.OnToggleMonMic)
@@ -278,6 +287,9 @@ class MainFrame(wx.Frame):
         menu_file = wx.Menu()
         menu_file.Append(ID_ADD_FILES, "&Añadir archivos de audio...\tCtrl+O", "Añade canciones a la lista de reproducción")
         menu_file.Append(ID_CLEAR_LIST, "&Limpiar lista de reproducción", "Elimina todas las canciones de la lista")
+        menu_file.AppendSeparator()
+        menu_file.Append(ID_EXPORT_PROFILE, "&Exportar Perfil de Configuración...", "Guarda toda la configuración actual en un archivo JSON")
+        menu_file.Append(ID_IMPORT_PROFILE, "&Importar Perfil de Configuración...", "Carga una configuración guardada desde un archivo JSON")
         menu_file.AppendSeparator()
         item_exit = menu_file.Append(wx.ID_EXIT, "&Salir del programa\tAlt+F4", "Cierra el transmisor de radio")
         menubar.Append(menu_file, "&Archivo")
@@ -320,6 +332,8 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self.OnAddFiles, id=ID_ADD_FILES)
         self.Bind(wx.EVT_MENU, self.OnClearList, id=ID_CLEAR_LIST)
         self.Bind(wx.EVT_MENU, self.OnHelp, id=ID_HELP_SHORTCUTS)
+        self.Bind(wx.EVT_MENU, self.OnExportProfile, id=ID_EXPORT_PROFILE)
+        self.Bind(wx.EVT_MENU, self.OnImportProfile, id=ID_IMPORT_PROFILE)
         self.Bind(wx.EVT_MENU, lambda e: self.Close(), item_exit)
         self.Bind(wx.EVT_MENU, self.OnAbout, item_about)
 
@@ -345,6 +359,7 @@ class MainFrame(wx.Frame):
             wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F10, ID_PREV),
             wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('O'), ID_ADD_FILES),
             wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('D'), ID_DUCKING),
+            wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('K'), ID_KARAOKE),
             wx.AcceleratorEntry(wx.ACCEL_CTRL, wx.WXK_UP, ID_VOL_MUSIC_UP),
             wx.AcceleratorEntry(wx.ACCEL_CTRL, wx.WXK_DOWN, ID_VOL_MUSIC_DOWN),
             wx.AcceleratorEntry(wx.ACCEL_ALT, wx.WXK_UP, ID_VOL_MIC_UP),
@@ -450,6 +465,65 @@ class MainFrame(wx.Frame):
                 sound_cue="error",
                 interrupt=True,
             )
+
+    def OnExportProfile(self, event):
+        """Exporta la configuración actual a un archivo JSON de perfil."""
+        with wx.FileDialog(
+            self,
+            "Exportar Perfil de Configuración",
+            defaultFile="perfil_radio.json",
+            wildcard="Perfiles JSON (*.json)|*.json",
+            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        ) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                try:
+                    self.config.export_profile(dlg.GetPath())
+                    self.speaker.announce("Perfil de configuración exportado correctamente", interrupt=True)
+                except Exception as e:
+                    self.speaker.announce(f"Error al exportar perfil: {e}", sound_cue="error", interrupt=True)
+
+    def OnImportProfile(self, event):
+        """Importa un perfil de configuración desde un archivo JSON y actualiza el motor."""
+        with wx.FileDialog(
+            self,
+            "Importar Perfil de Configuración",
+            wildcard="Perfiles JSON (*.json)|*.json",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        ) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                try:
+                    self.config.import_profile(dlg.GetPath())
+                    self.engine.set_music_volume(int(self.config.get("music_volume", 80)))
+                    self.engine.set_tandas_volume(int(self.config.get("tandas_volume", 80)))
+                    self.engine.set_mic_volume(int(self.config.get("mic_volume", 100)))
+                    self.engine.set_monitor_volume(int(self.config.get("monitor_volume", 80)))
+                    self.engine.set_soundboard_volume(int(self.config.get("soundboard_volume", 90)))
+                    self.engine.set_ducking(bool(self.config.get("ducking_enabled", True)))
+                    self.engine.set_monitor_mic(bool(self.config.get("monitor_mic", False)))
+                    self.engine.set_karaoke(bool(self.config.get("karaoke_enabled", False)))
+                    self.engine.mic_effects.load_settings(self.config.get("mic_effects", {}))
+                    self.engine.soundboard.load_from_config()
+
+                    self.chk_ducking.SetValue(bool(self.config.get("ducking_enabled", True)))
+                    self.chk_mon_mic.SetValue(bool(self.config.get("monitor_mic", False)))
+                    self.chk_karaoke.SetValue(bool(self.config.get("karaoke_enabled", False)))
+                    self.soundboard_panel.refresh_list()
+                    self.SetupAccelerators()
+
+                    self.speaker.announce("Perfil de configuración importado y aplicado correctamente", interrupt=True)
+                except Exception as e:
+                    self.speaker.announce(f"Error al importar perfil: {e}", sound_cue="error", interrupt=True)
+
+    def OnToggleKaraoke(self, event):
+        """Activa o desactiva el modo karaoke (baja la pista para cantar con efectos)."""
+        if event.GetEventType() == wx.EVT_MENU.typeId:
+            new_val = not self.chk_karaoke.GetValue()
+            self.chk_karaoke.SetValue(new_val)
+        else:
+            new_val = self.chk_karaoke.GetValue()
+        self.engine.set_karaoke(new_val)
+        estado = "activado" if new_val else "desactivado"
+        self.speaker.announce(f"Modo Karaoke {estado}", interrupt=True)
 
     def OnMicEffects(self, event):
         """Abre el diálogo de efectos de micrófono en tiempo real."""
