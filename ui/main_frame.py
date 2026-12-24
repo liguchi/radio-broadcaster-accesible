@@ -15,6 +15,8 @@ from .server_dialog import ServerConfigDialog
 from .devices_dialog import DevicesDialog
 from .help_dialog import HelpDialog
 from .playlist_panel import PlaylistPanel
+from .mic_effects_dialog import MicEffectsDialog
+from .soundboard_panel import SoundboardPanel
 
 
 # Identificadores de comandos y atajos de teclado
@@ -38,6 +40,8 @@ ID_VOL_MIC_DOWN = 2017
 ID_VOL_MON_UP = 2018
 ID_VOL_MON_DOWN = 2019
 ID_SHARE_URL = 2020
+ID_MIC_EFFECTS = 2021
+ID_SOUNDBOARD_BASE = 3000
 
 
 class MainFrame(wx.Frame):
@@ -103,8 +107,16 @@ class MainFrame(wx.Frame):
         self.btn_mic.SetFont(font_btn)
         setup_accessible_control(self.btn_mic, "Abrir Micrófono (F6)", "Abre o silencia el micrófono para salir al aire con señales sonoras.")
 
+        self.btn_mic_effects = wx.Button(box_stream, ID_MIC_EFFECTS, label="&Efectos de Mic...", size=(-1, 40))
+        setup_accessible_control(
+            self.btn_mic_effects,
+            "Efectos de Micrófono",
+            "Abre la configuración de ecualizador, compresor y reverb en tiempo real.",
+        )
+
         row_buttons.Add(self.btn_broadcast, 1, wx.RIGHT | wx.EXPAND, 8)
-        row_buttons.Add(self.btn_mic, 1, wx.EXPAND, 0)
+        row_buttons.Add(self.btn_mic, 1, wx.RIGHT | wx.EXPAND, 8)
+        row_buttons.Add(self.btn_mic_effects, 0, wx.EXPAND, 0)
         sizer_stream.Add(row_buttons, 0, wx.EXPAND | wx.ALL, 5)
 
         # Opciones de mezcla y monitoreo
@@ -226,6 +238,20 @@ class MainFrame(wx.Frame):
         sizer_lists.Add(self.tandas_panel, 1, wx.EXPAND)
         main_sizer.Add(sizer_lists, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
+        # -------------------------------------------------------------
+        # SECCIÓN 4: Botonera de Efectos (Samples)
+        # -------------------------------------------------------------
+        box_sb = wx.StaticBox(panel, label="&Botonera de Efectos (Disparo en Tiempo Real)")
+        sizer_sb = wx.StaticBoxSizer(box_sb, wx.VERTICAL)
+        self.soundboard_panel = SoundboardPanel(
+            box_sb,
+            engine=self.engine,
+            config=self.config,
+            on_shortcuts_changed=self.SetupAccelerators,
+        )
+        sizer_sb.Add(self.soundboard_panel, 1, wx.EXPAND | wx.ALL, 4)
+        main_sizer.Add(sizer_sb, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
         panel.SetSizer(main_sizer)
 
         # -------------------------------------------------------------
@@ -233,6 +259,7 @@ class MainFrame(wx.Frame):
         # -------------------------------------------------------------
         self.btn_broadcast.Bind(wx.EVT_BUTTON, self.OnToggleBroadcast)
         self.btn_mic.Bind(wx.EVT_BUTTON, self.OnToggleMic)
+        self.btn_mic_effects.Bind(wx.EVT_BUTTON, self.OnMicEffects)
         self.btn_share_url.Bind(wx.EVT_BUTTON, self.OnShareUrl)
         self.chk_ducking.Bind(wx.EVT_CHECKBOX, self.OnToggleDucking)
         self.chk_mon_mic.Bind(wx.EVT_CHECKBOX, self.OnToggleMonMic)
@@ -325,8 +352,47 @@ class MainFrame(wx.Frame):
             wx.AcceleratorEntry(wx.ACCEL_SHIFT, wx.WXK_UP, ID_VOL_MON_UP),
             wx.AcceleratorEntry(wx.ACCEL_SHIFT, wx.WXK_DOWN, ID_VOL_MON_DOWN),
         ]
+
+        # Atajos dinámicos de la botonera de efectos
+        for idx, sample in enumerate(self.engine.soundboard.samples):
+            sc = (sample.get("shortcut") or "").strip()
+            if not sc:
+                continue
+            entry = self._parse_shortcut(sc, ID_SOUNDBOARD_BASE + idx)
+            if entry is not None:
+                entries.append(entry)
+                cmd_id = ID_SOUNDBOARD_BASE + idx
+                self.Bind(wx.EVT_MENU, lambda e, i=idx: self.engine.soundboard.play_sample(i), id=cmd_id)
+
         accel = wx.AcceleratorTable(entries)
         self.SetAcceleratorTable(accel)
+
+    @staticmethod
+    def _parse_shortcut(shortcut: str, cmd_id: int) -> Optional[wx.AcceleratorEntry]:
+        """Convierte una cadena como 'Ctrl+1' o 'F11' en wx.AcceleratorEntry."""
+        parts = [p.strip() for p in shortcut.split("+") if p.strip()]
+        if not parts:
+            return None
+        flags = wx.ACCEL_NORMAL
+        key_str = parts[-1].upper()
+        for mod in parts[:-1]:
+            m = mod.upper()
+            if m == "CTRL":
+                flags |= wx.ACCEL_CTRL
+            elif m == "ALT":
+                flags |= wx.ACCEL_ALT
+            elif m == "SHIFT":
+                flags |= wx.ACCEL_SHIFT
+
+        if key_str.startswith("F") and key_str[1:].isdigit():
+            f_num = int(key_str[1:])
+            if 1 <= f_num <= 12:
+                return wx.AcceleratorEntry(flags, wx.WXK_F1 + f_num - 1, cmd_id)
+        elif key_str == "SPACE":
+            return wx.AcceleratorEntry(flags, wx.WXK_SPACE, cmd_id)
+        elif len(key_str) == 1:
+            return wx.AcceleratorEntry(flags, ord(key_str), cmd_id)
+        return None
 
     def SetupTimer(self):
         """Temporizador periódico (250 ms) para refrescar tiempo y oyentes."""
@@ -384,6 +450,11 @@ class MainFrame(wx.Frame):
                 sound_cue="error",
                 interrupt=True,
             )
+
+    def OnMicEffects(self, event):
+        """Abre el diálogo de efectos de micrófono en tiempo real."""
+        with MicEffectsDialog(self, self.engine, self.config) as dlg:
+            dlg.ShowModal()
 
     def OnToggleMic(self, event):
         """Abre o silencia el micrófono con confirmación sonora."""

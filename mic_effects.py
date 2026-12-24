@@ -1,0 +1,198 @@
+"""
+Procesador de efectos en tiempo real para micrófono (EQ 3 bandas, Compresor, Reverb).
+Implementado con NumPy puro para baja latencia sin dependencias externas adicionales.
+"""
+
+import threading
+import numpy as np
+from typing import Dict, Any
+
+
+class MicEffectsProcessor:
+    """Procesa bloques estéreo float32 (num_frames, 2) en tiempo real."""
+
+    def __init__(self, sample_rate: int = 44100):
+        self.sample_rate = sample_rate
+        self._lock = threading.Lock()
+
+        # Configuración por defecto
+        self.eq_enabled: bool = False
+        self.eq_low_db: float = 0.0    # -12 a +12 dB
+        self.eq_mid_db: float = 0.0    # -12 a +12 dB
+        self.eq_high_db: float = 0.0   # -12 a +12 dB
+
+        self.comp_enabled: bool = False
+        self.comp_threshold_db: float = -18.0  # -40 a 0 dB
+        self.comp_ratio: float = 4.0           # 1.0 a 12.0
+        self.comp_makeup_db: float = 4.0       # 0 a 18 dB
+
+        self.reverb_enabled: bool = False
+        self.reverb_mix: float = 0.25          # 0.0 a 1.0
+        self.reverb_decay: float = 0.45        # 0.1 a 0.85
+
+        # Estado interno de filtros EQ (2 canales)
+        self._lp_state = np.zeros(2, dtype=np.float32)
+        self._hp_state = np.zeros(2, dtype=np.float32)
+        self._hp_prev_in = np.zeros(2, dtype=np.float32)
+
+        # Estado interno del compresor
+        self._comp_env: float = 0.0
+
+        # Buffer circular para reverb multi-tap (máx ~0.5s)
+        self._rev_buf_len = int(self.sample_rate * 0.5)
+        self._rev_buf = np.zeros((self._rev_buf_len, 2), dtype=np.float32)
+        self._rev_pos: int = 0
+        # Taps en muestras (aprox 29ms, 43ms, 61ms, 83ms)
+        self._rev_taps = [
+            int(self.sample_rate * 0.029),
+            int(self.sample_rate * 0.043),
+            int(self.sample_rate * 0.061),
+            int(self.sample_rate * 0.083),
+        ]
+
+    def load_settings(self, cfg: Dict[str, Any]) -> None:
+        """Carga parámetros desde un diccionario de configuración."""
+        with self._lock:
+            self.eq_enabled = bool(cfg.get("eq_enabled", False))
+            self.eq_low_db = float(cfg.get("eq_low_db", 0.0))
+            self.eq_mid_db = float(cfg.get("eq_mid_db", 0.0))
+            self.eq_high_db = float(cfg.get("eq_high_db", 0.0))
+
+            self.comp_enabled = bool(cfg.get("comp_enabled", False))
+            self.comp_threshold_db = float(cfg.get("comp_threshold_db", -18.0))
+            self.comp_ratio = max(1.0, float(cfg.get("comp_ratio", 4.0)))
+            self.comp_makeup_db = float(cfg.get("comp_makeup_db", 4.0))
+
+            self.reverb_enabled = bool(cfg.get("reverb_enabled", False))
+            self.reverb_mix = float(np.clip(cfg.get("reverb_mix", 0.25), 0.0, 1.0))
+            self.reverb_decay = float(np.clip(cfg.get("reverb_decay", 0.45), 0.05, 0.85))
+
+    def get_settings(self) -> Dict[str, Any]:
+        """Devuelve la configuración actual como diccionario."""
+        with self._lock:
+            return {
+                "eq_enabled": self.eq_enabled,
+                "eq_low_db": self.eq_low_db,
+                "eq_mid_db": self.eq_mid_db,
+                "eq_high_db": self.eq_high_db,
+                "comp_enabled": self.comp_enabled,
+                "comp_threshold_db": self.comp_threshold_db,
+                "comp_ratio": self.comp_ratio,
+                "comp_makeup_db": self.comp_makeup_db,
+                "reverb_enabled": self.reverb_enabled,
+                "reverb_mix": self.reverb_mix,
+                "reverb_decay": self.reverb_decay,
+            }
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        """Aplica EQ -> Compresor -> Reverb al bloque de audio."""
+        if chunk.size == 0:
+            return chunk
+
+        with self._lock:
+            if not (self.eq_enabled or self.comp_enabled or self.reverb_enabled):
+                return chunk
+
+            out = chunk.astype(np.float32, copy=True)
+
+            if self.eq_enabled:
+                out = self._apply_eq(out)
+
+            if self.comp_enabled:
+                out = self._apply_compressor(out)
+
+            if self.reverb_enabled:
+                out = self._apply_reverb(out)
+
+            return np.clip(out, -1.0, 1.0)
+
+    def _apply_eq(self, data: np.ndarray) -> np.ndarray:
+        """Ecualizador de 3 bandas mediante cruce simple pasa-bajos / pasa-altos."""
+        low_gain = 10.0 ** (self.eq_low_db / 20.0)
+        mid_gain = 10.0 ** (self.eq_mid_db / 20.0)
+        high_gain = 10.0 ** (self.eq_high_db / 20.0)
+
+        # Coeficientes aproximados para ~250 Hz (LP) y ~3500 Hz (HP)
+        alpha_lp = 0.035
+        alpha_hp = 0.60
+
+        n = data.shape[0]
+        low_band = np.empty_like(data)
+        high_band = np.empty_like(data)
+
+        lp = self._lp_state
+        hp = self._hp_state
+        hp_prev = self._hp_prev_in
+
+        for i in range(n):
+            x = data[i]
+            lp = lp + alpha_lp * (x - lp)
+            low_band[i] = lp
+
+            hp = alpha_hp * (hp + x - hp_prev)
+            hp_prev = x
+            high_band[i] = hp
+
+        self._lp_state = lp
+        self._hp_state = hp
+        self._hp_prev_in = hp_prev
+
+        mid_band = data - low_band - high_band
+        return (low_band * low_gain) + (mid_band * mid_gain) + (high_band * high_gain)
+
+    def _apply_compressor(self, data: np.ndarray) -> np.ndarray:
+        """Compresor dinámico con seguidor de envolvente."""
+        thresh_lin = 10.0 ** (self.comp_threshold_db / 20.0)
+        makeup_lin = 10.0 ** (self.comp_makeup_db / 20.0)
+        ratio = max(1.0, self.comp_ratio)
+
+        # Ataque rápido (~5ms) y relajación suave (~100ms)
+        att = 0.005
+        rel = 0.0005
+
+        env = self._comp_env
+        n = data.shape[0]
+        gains = np.empty(n, dtype=np.float32)
+
+        mono_abs = np.max(np.abs(data), axis=1)
+        for i in range(n):
+            level = float(mono_abs[i])
+            if level > env:
+                env += att * (level - env)
+            else:
+                env += rel * (level - env)
+
+            if env > thresh_lin and env > 1e-6:
+                over_db = 20.0 * np.log10(env / thresh_lin)
+                reduced_db = over_db * (1.0 - 1.0 / ratio)
+                gains[i] = 10.0 ** (-reduced_db / 20.0)
+            else:
+                gains[i] = 1.0
+
+        self._comp_env = env
+        return data * gains[:, np.newaxis] * makeup_lin
+
+    def _apply_reverb(self, data: np.ndarray) -> np.ndarray:
+        """Reverb estéreo ligero basado en buffer circular multi-tap."""
+        n = data.shape[0]
+        buf = self._rev_buf
+        buf_len = self._rev_buf_len
+        pos = self._rev_pos
+        decay = self.reverb_decay
+        mix = self.reverb_mix
+
+        wet = np.zeros_like(data)
+        for i in range(n):
+            tap_sum = np.zeros(2, dtype=np.float32)
+            for t_idx, tap in enumerate(self._rev_taps):
+                r_pos = (pos - tap) % buf_len
+                # Alternar peso L/R ligeramente para sensación estéreo
+                w = decay * (0.75 ** t_idx)
+                tap_sum += buf[r_pos] * w
+
+            buf[pos] = data[i] + tap_sum * 0.35
+            wet[i] = tap_sum
+            pos = (pos + 1) % buf_len
+
+        self._rev_pos = pos
+        return data * (1.0 - mix) + wet * mix

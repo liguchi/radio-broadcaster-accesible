@@ -21,6 +21,7 @@ import soundfile as sf
 
 from .encoder import Mp3Encoder
 from .broadcaster import BroadcastManager
+from .mic_effects import MicEffectsProcessor
 
 
 SAMPLE_RATE = 44100
@@ -457,6 +458,107 @@ class MicCapture:
             self._flush_queue()
 
 
+class SoundboardEngine:
+    """Motor de botonera de efectos/samples para disparo instantáneo en tiempo real."""
+
+    def __init__(self, config):
+        self.config = config
+        self._lock = threading.Lock()
+        self.samples: List[Dict[str, Any]] = []
+        self._cache: Dict[str, np.ndarray] = {}
+        self._active_voices: List[List[Any]] = []  # [[audio_array, pos], ...]
+        self.load_from_config()
+
+    def load_from_config(self) -> None:
+        raw = self.config.get("soundboard_samples", [])
+        with self._lock:
+            self.samples = [dict(item) for item in raw if isinstance(item, dict) and item.get("path")]
+
+    def _save_to_config(self) -> None:
+        self.config.set("soundboard_samples", [dict(s) for s in self.samples])
+
+    def _decode_file(self, path: str) -> Optional[np.ndarray]:
+        if path in self._cache:
+            return self._cache[path]
+        if not os.path.exists(path):
+            return None
+        try:
+            data, sr = sf.read(path, dtype="float32", always_2d=True)
+            if data.shape[1] == 1:
+                data = np.column_stack((data[:, 0], data[:, 0]))
+            elif data.shape[1] > 2:
+                data = data[:, :2]
+            if sr != SAMPLE_RATE and data.shape[0] > 0:
+                ratio = SAMPLE_RATE / float(sr)
+                new_len = max(1, int(round(data.shape[0] * ratio)))
+                x_old = np.linspace(0.0, 1.0, data.shape[0], endpoint=False)
+                x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
+                left = np.interp(x_new, x_old, data[:, 0])
+                right = np.interp(x_new, x_old, data[:, 1])
+                data = np.column_stack((left, right)).astype(np.float32)
+            self._cache[path] = data
+            return data
+        except Exception as e:
+            print(f"Error al decodificar sample {path}: {e}")
+            return None
+
+    def add_sample(self, name: str, path: str, shortcut: str = "") -> int:
+        with self._lock:
+            self.samples.append({"name": name, "path": path, "shortcut": shortcut})
+            self._save_to_config()
+            idx = len(self.samples) - 1
+        # Pre-decodificar en segundo plano
+        threading.Thread(target=self._decode_file, args=(path,), daemon=True).start()
+        return idx
+
+    def remove_sample(self, index: int) -> None:
+        with self._lock:
+            if 0 <= index < len(self.samples):
+                self.samples.pop(index)
+                self._save_to_config()
+
+    def set_shortcut(self, index: int, shortcut: str) -> None:
+        with self._lock:
+            if 0 <= index < len(self.samples):
+                self.samples[index]["shortcut"] = shortcut
+                self._save_to_config()
+
+    def play_sample(self, index: int) -> bool:
+        with self._lock:
+            if not (0 <= index < len(self.samples)):
+                return False
+            path = self.samples[index].get("path", "")
+        audio = self._decode_file(path)
+        if audio is None or audio.shape[0] == 0:
+            return False
+        with self._lock:
+            self._active_voices.append([audio, 0])
+        return True
+
+    def stop_all(self) -> None:
+        with self._lock:
+            self._active_voices.clear()
+
+    def read_chunk(self, num_frames: int) -> np.ndarray:
+        out = np.zeros((num_frames, 2), dtype=np.float32)
+        with self._lock:
+            if not self._active_voices:
+                return out
+            still_active = []
+            for voice in self._active_voices:
+                arr, pos = voice
+                rem = arr.shape[0] - pos
+                if rem <= 0:
+                    continue
+                take = min(num_frames, rem)
+                out[:take] += arr[pos : pos + take]
+                if pos + take < arr.shape[0]:
+                    voice[1] = pos + take
+                    still_active.append(voice)
+            self._active_voices = still_active
+        return out
+
+
 class AudioEngine:
     """
     Motor central de audio: sincroniza reproducción de música, micrófono,
@@ -469,12 +571,16 @@ class AudioEngine:
         self.player = TrackPlayer(on_track_end=self._on_track_ended, on_error=self._on_player_error)
         self.tandas_player = TrackPlayer(on_track_end=self._on_tanda_ended, on_error=self._on_player_error)
         self.mic = MicCapture(device=self.config.get("input_device"))
+        self.mic_effects = MicEffectsProcessor(SAMPLE_RATE)
+        self.mic_effects.load_settings(self.config.get("mic_effects", {}))
+        self.soundboard = SoundboardEngine(self.config)
         self.encoder = Mp3Encoder(bitrate=int(self.config.get("icecast_bitrate", 128)))
         self.broadcaster = BroadcastManager(self.config, on_disconnect=self._on_broadcaster_disconnect)
 
         # Volúmenes
         self.music_volume: float = self.config.get("music_volume", 80) / 100.0
         self.tandas_volume: float = self.config.get("tandas_volume", 80) / 100.0
+        self.soundboard_volume: float = self.config.get("soundboard_volume", 90) / 100.0
         self.mic_volume: float = (self.config.get("mic_volume", 100) / 100.0) * 1.5
         self.monitor_volume: float = self.config.get("monitor_volume", 80) / 100.0
         self.monitor_mic: bool = self.config.get("monitor_mic", False)
@@ -568,10 +674,13 @@ class AudioEngine:
         Toma música, toma micrófono, aplica ducking, genera monitoreo y encola
         el bloque de emisión hacia el hilo de codificación sin bloquear.
         """
-        # 1. Obtener audio de música, tandas y micrófono
+        # 1. Obtener audio de música, tandas, botonera y micrófono
         music_chunk = self.player.read_chunk(num_frames)
         tandas_chunk = self.tandas_player.read_chunk(num_frames)
+        sb_chunk = self.soundboard.read_chunk(num_frames)
         mic_chunk = self.mic.read_chunk(num_frames)
+        if self.mic.is_mic_open:
+            mic_chunk = self.mic_effects.process(mic_chunk)
 
         # 2. Calcular atenuación automática suave (Ducking)
         target_duck = self.ducking_level if (self.mic.is_mic_open and self.ducking_enabled) else 1.0
@@ -585,6 +694,7 @@ class AudioEngine:
         broadcast_mix = (
             (music_chunk * effective_music_gain)
             + (tandas_chunk * effective_tandas_gain)
+            + (sb_chunk * self.soundboard_volume)
             + (mic_chunk * effective_mic_gain)
         )
         broadcast_mix = np.clip(broadcast_mix, -1.0, 1.0)
@@ -603,9 +713,18 @@ class AudioEngine:
 
         # 5. Mezcla de monitoreo local en auriculares
         if self.monitor_mic:
-            monitor_raw = (music_chunk * self.music_volume + tandas_chunk * self.tandas_volume + mic_chunk * self.mic_volume)
+            monitor_raw = (
+                music_chunk * self.music_volume
+                + tandas_chunk * self.tandas_volume
+                + sb_chunk * self.soundboard_volume
+                + mic_chunk * self.mic_volume
+            )
         else:
-            monitor_raw = (music_chunk * self.music_volume + tandas_chunk * self.tandas_volume)
+            monitor_raw = (
+                music_chunk * self.music_volume
+                + tandas_chunk * self.tandas_volume
+                + sb_chunk * self.soundboard_volume
+            )
 
         monitor_mix = np.clip(monitor_raw * self.monitor_volume, -1.0, 1.0)
 
@@ -681,6 +800,11 @@ class AudioEngine:
         clamped = max(0, min(100, int(percent)))
         self.tandas_volume = clamped / 100.0
         self.config.set("tandas_volume", clamped)
+
+    def set_soundboard_volume(self, percent: int) -> None:
+        clamped = max(0, min(100, percent))
+        self.soundboard_volume = clamped / 100.0
+        self.config.set("soundboard_volume", clamped)
 
     def set_mic_volume(self, percent: int) -> None:
         """Ajusta el volumen del micrófono (0 a 150%)."""

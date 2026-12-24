@@ -51,6 +51,23 @@ class AppConfig:
         "tandas_playlist": [],
         "last_folder": "",
         "last_playlist_folder": "",
+        # Efectos de micrófono
+        "mic_effects": {
+            "eq_enabled": False,
+            "eq_low_db": 0.0,
+            "eq_mid_db": 0.0,
+            "eq_high_db": 0.0,
+            "comp_enabled": False,
+            "comp_threshold_db": -18.0,
+            "comp_ratio": 4.0,
+            "comp_makeup_db": 4.0,
+            "reverb_enabled": False,
+            "reverb_mix": 0.25,
+            "reverb_decay": 0.45,
+        },
+        # Botonera de efectos / samples
+        "soundboard_volume": 90,
+        "soundboard_samples": [],  # Lista de dicts: {"name": str, "path": str, "shortcut": str}
     }
 
     def __init__(self, filename: str = "radio_config.json"):
