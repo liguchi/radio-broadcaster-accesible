@@ -1,0 +1,593 @@
+"""
+Ventana principal accesible para Radio Broadcaster.
+Control integral de transmisión, micrófono con señales sonoras,
+reproducción de música local y volúmenes independientes.
+"""
+
+import os
+import wx
+from typing import List, Optional
+
+from ..config import get_config
+from ..accessibility import get_speaker, setup_accessible_control
+from ..audio_engine import AudioEngine
+from .server_dialog import ServerConfigDialog
+from .devices_dialog import DevicesDialog
+from .help_dialog import HelpDialog
+from .playlist_panel import PlaylistPanel
+
+
+# Identificadores de comandos y atajos de teclado
+ID_TRANSMIT = 2001
+ID_MIC = 2002
+ID_DUCKING = 2003
+ID_PLAY_PAUSE = 2004
+ID_STOP = 2005
+ID_NEXT = 2006
+ID_PREV = 2007
+ID_ADD_FILES = 2008
+ID_REMOVE_FILE = 2009
+ID_CLEAR_LIST = 2010
+ID_CONFIG_SERVER = 2011
+ID_CONFIG_DEVICES = 2012
+ID_HELP_SHORTCUTS = 2013
+ID_VOL_MUSIC_UP = 2014
+ID_VOL_MUSIC_DOWN = 2015
+ID_VOL_MIC_UP = 2016
+ID_VOL_MIC_DOWN = 2017
+ID_VOL_MON_UP = 2018
+ID_VOL_MON_DOWN = 2019
+ID_SHARE_URL = 2020
+
+
+class MainFrame(wx.Frame):
+    """Ventana principal de la estación de radio accesible."""
+
+    def __init__(self):
+        super().__init__(None, title="Radio Broadcaster Accesible", size=(840, 720))
+        self.config = get_config()
+        self.speaker = get_speaker(self)
+        self.engine = AudioEngine(self.config)
+
+        # Estado previo de transmisión para detectar desconexiones remotas
+        self._was_broadcasting: bool = False
+        self._current_stream_urls: List[str] = []
+
+        # Vincular callbacks del motor de audio
+        self.engine.on_track_change = self.OnEngineTrackChanged
+        self.engine.on_error = self.OnEngineError
+        self.engine.on_disconnect = self.OnEngineDisconnect
+
+        self.InitUI()
+        self.SetupAccelerators()
+        self.SetupTimer()
+
+        # Iniciar motor de audio
+        self.engine.start()
+
+        # Cargar listas previas si existen
+        self.music_panel.load_saved_playlist()
+        self.tandas_panel.load_saved_playlist()
+
+        self.speaker.announce("Radio Broadcaster Accesible listo. Presiona F1 para consultar los atajos de teclado.")
+
+    def InitUI(self):
+        # 1. Menú principal accesible
+        self.CreateMenuBar()
+
+        # 2. Barra de estado accesible (3 secciones)
+        self.statusbar = self.CreateStatusBar(3)
+        self.statusbar.SetStatusWidths([240, 200, -1])
+        self.statusbar.SetStatusText("Emisión: Detenida", 0)
+        self.statusbar.SetStatusText("Micrófono: Silenciado", 1)
+        self.statusbar.SetStatusText("Música: En espera", 2)
+
+        panel = wx.Panel(self)
+        main_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # -------------------------------------------------------------
+        # SECCIÓN 1: Control de Emisión y Micrófono
+        # -------------------------------------------------------------
+        box_stream = wx.StaticBox(panel, label="&Control de Emisión y Transmisión")
+        sizer_stream = wx.StaticBoxSizer(box_stream, wx.VERTICAL)
+
+        row_buttons = wx.BoxSizer(wx.HORIZONTAL)
+
+        self.btn_broadcast = wx.Button(box_stream, ID_TRANSMIT, label="&Transmitir en Vivo (F5)", size=(-1, 40))
+        font_btn = self.btn_broadcast.GetFont()
+        font_btn.SetWeight(wx.FONTWEIGHT_BOLD)
+        self.btn_broadcast.SetFont(font_btn)
+        setup_accessible_control(self.btn_broadcast, "Transmitir en Vivo (F5)", "Inicia o detiene la transmisión hacia los oyentes.")
+
+        self.btn_mic = wx.Button(box_stream, ID_MIC, label="&Abrir Micrófono (F6)", size=(-1, 40))
+        self.btn_mic.SetFont(font_btn)
+        setup_accessible_control(self.btn_mic, "Abrir Micrófono (F6)", "Abre o silencia el micrófono para salir al aire con señales sonoras.")
+
+        row_buttons.Add(self.btn_broadcast, 1, wx.RIGHT | wx.EXPAND, 8)
+        row_buttons.Add(self.btn_mic, 1, wx.EXPAND, 0)
+        sizer_stream.Add(row_buttons, 0, wx.EXPAND | wx.ALL, 5)
+
+        # Opciones de mezcla y monitoreo
+        row_opts = wx.BoxSizer(wx.HORIZONTAL)
+        self.chk_ducking = wx.CheckBox(box_stream, ID_DUCKING, label="&Atenuar música automáticamente al hablar (Ducking - Ctrl+D)")
+        self.chk_ducking.SetValue(self.config.get("ducking_enabled", True))
+        setup_accessible_control(self.chk_ducking, "Atenuación automática de música", "Baja automáticamente el volumen de la música mientras el micrófono está abierto.")
+
+        self.chk_mon_mic = wx.CheckBox(box_stream, label="Escuchar &micrófono en mis auriculares")
+        self.chk_mon_mic.SetValue(self.config.get("monitor_mic", False))
+        setup_accessible_control(self.chk_mon_mic, "Escuchar micrófono en auriculares", "Desactivado por defecto para evitar retroalimentación en auriculares.")
+
+        row_opts.Add(self.chk_ducking, 0, wx.RIGHT, 15)
+        row_opts.Add(self.chk_mon_mic, 0)
+        sizer_stream.Add(row_opts, 0, wx.ALL, 5)
+
+        # Etiqueta de URL de transmisión y botón para compartir
+        row_url = wx.BoxSizer(wx.HORIZONTAL)
+        self.lbl_stream_url = wx.StaticText(box_stream, label="URL para oyentes: (Emisión detenida)")
+        setup_accessible_control(self.lbl_stream_url, "Dirección URL para oyentes")
+
+        self.btn_share_url = wx.Button(box_stream, ID_SHARE_URL, label="&Compartir URL")
+        self.btn_share_url.Disable()
+        setup_accessible_control(
+            self.btn_share_url,
+            "Compartir URL de emisión",
+            "Copia la dirección URL de la transmisión en vivo al portapapeles para compartirla.",
+        )
+
+        row_url.Add(self.lbl_stream_url, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row_url.Add(self.btn_share_url, 0, wx.ALIGN_CENTER_VERTICAL)
+        sizer_stream.Add(row_url, 0, wx.EXPAND | wx.ALL, 5)
+
+        main_sizer.Add(sizer_stream, 0, wx.EXPAND | wx.ALL, 8)
+
+        # -------------------------------------------------------------
+        # SECCIÓN 2: Control de Volúmenes Independientes
+        # -------------------------------------------------------------
+        box_vol = wx.StaticBox(panel, label="&Volúmenes Independientes de Fuentes de Audio")
+        sizer_vol = wx.StaticBoxSizer(box_vol, wx.VERTICAL)
+
+        grid_vol = wx.FlexGridSizer(4, 3, 6, 10)
+        grid_vol.AddGrowableCol(1, 1)
+
+        # Fila 1: Volumen de Música
+        lbl_v_music = wx.StaticText(box_vol, label="Volumen &Música (Ctrl+Arriba/Abajo):")
+        init_v_mus = self.config.get("music_volume", 80)
+        self.slider_music = wx.Slider(box_vol, value=init_v_mus, minValue=0, maxValue=100, style=wx.SL_HORIZONTAL)
+        self.lbl_v_music_val = wx.StaticText(box_vol, label=f"{init_v_mus} %", size=(50, -1))
+        setup_accessible_control(self.slider_music, f"Volumen de música: {init_v_mus}%", "Ajusta el volumen de las canciones de 0 a 100%. Usa Ctrl+Arriba o Ctrl+Abajo.")
+
+        grid_vol.Add(lbl_v_music, 0, wx.ALIGN_CENTER_VERTICAL)
+        grid_vol.Add(self.slider_music, 1, wx.EXPAND)
+        grid_vol.Add(self.lbl_v_music_val, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        # Fila 1b: Volumen de Tandas
+        lbl_v_tandas = wx.StaticText(box_vol, label="Volumen &Tandas:")
+        init_v_tandas = self.config.get("tandas_volume", 80)
+        self.slider_tandas = wx.Slider(box_vol, value=init_v_tandas, minValue=0, maxValue=100, style=wx.SL_HORIZONTAL)
+        self.lbl_v_tandas_val = wx.StaticText(box_vol, label=f"{init_v_tandas} %", size=(50, -1))
+        setup_accessible_control(self.slider_tandas, f"Volumen de tandas: {init_v_tandas}%", "Ajusta el volumen de las tandas comerciales de 0 a 100%.")
+
+        grid_vol.Add(lbl_v_tandas, 0, wx.ALIGN_CENTER_VERTICAL)
+        grid_vol.Add(self.slider_tandas, 1, wx.EXPAND)
+        grid_vol.Add(self.lbl_v_tandas_val, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        # Fila 2: Volumen de Micrófono
+        lbl_v_mic = wx.StaticText(box_vol, label="Volumen Micró&fono (Alt+Arriba/Abajo):")
+        init_v_mic = self.config.get("mic_volume", 100)
+        self.slider_mic = wx.Slider(box_vol, value=init_v_mic, minValue=0, maxValue=150, style=wx.SL_HORIZONTAL)
+        self.lbl_v_mic_val = wx.StaticText(box_vol, label=f"{init_v_mic} %", size=(50, -1))
+        setup_accessible_control(self.slider_mic, f"Volumen de micrófono: {init_v_mic}%", "Ajusta el volumen y ganancia de tu voz de 0 a 150%. Usa Alt+Arriba o Alt+Abajo.")
+
+        grid_vol.Add(lbl_v_mic, 0, wx.ALIGN_CENTER_VERTICAL)
+        grid_vol.Add(self.slider_mic, 1, wx.EXPAND)
+        grid_vol.Add(self.lbl_v_mic_val, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        # Fila 3: Volumen de Monitoreo Local
+        lbl_v_mon = wx.StaticText(box_vol, label="Volumen &Monitoreo Auriculares (Shift+Arriba/Abajo):")
+        init_v_mon = self.config.get("monitor_volume", 80)
+        self.slider_mon = wx.Slider(box_vol, value=init_v_mon, minValue=0, maxValue=100, style=wx.SL_HORIZONTAL)
+        self.lbl_v_mon_val = wx.StaticText(box_vol, label=f"{init_v_mon} %", size=(50, -1))
+        setup_accessible_control(self.slider_mon, f"Volumen de monitoreo: {init_v_mon}%", "Ajusta el volumen de retorno en tus auriculares sin afectar la transmisión.")
+
+        grid_vol.Add(lbl_v_mon, 0, wx.ALIGN_CENTER_VERTICAL)
+        grid_vol.Add(self.slider_mon, 1, wx.EXPAND)
+        grid_vol.Add(self.lbl_v_mon_val, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        sizer_vol.Add(grid_vol, 0, wx.EXPAND | wx.ALL, 5)
+        main_sizer.Add(sizer_vol, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        # -------------------------------------------------------------
+        # SECCIÓN 3: Reproductores Simultáneos (Música y Tandas)
+        # -------------------------------------------------------------
+        sizer_lists = wx.BoxSizer(wx.HORIZONTAL)
+
+        self.music_panel = PlaylistPanel(
+            panel,
+            title="&Reproductor de Música",
+            label_name="música",
+            player=self.engine.player,
+            config=self.config,
+            config_playlist_key="playlist",
+            config_mode_key="playback_mode",
+            speech_enabled_fn=lambda: bool(self.config.get("speech_enabled", True)),
+        )
+        self.tandas_panel = PlaylistPanel(
+            panel,
+            title="Reproductor de &Tandas",
+            label_name="tandas",
+            player=self.engine.tandas_player,
+            config=self.config,
+            config_playlist_key="tandas_playlist",
+            config_mode_key="tandas_playback_mode",
+            speech_enabled_fn=lambda: bool(self.config.get("speech_enabled", True)),
+        )
+
+        sizer_lists.Add(self.music_panel, 1, wx.EXPAND | wx.RIGHT, 6)
+        sizer_lists.Add(self.tandas_panel, 1, wx.EXPAND)
+        main_sizer.Add(sizer_lists, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        panel.SetSizer(main_sizer)
+
+        # -------------------------------------------------------------
+        # Enlace de eventos de controles
+        # -------------------------------------------------------------
+        self.btn_broadcast.Bind(wx.EVT_BUTTON, self.OnToggleBroadcast)
+        self.btn_mic.Bind(wx.EVT_BUTTON, self.OnToggleMic)
+        self.btn_share_url.Bind(wx.EVT_BUTTON, self.OnShareUrl)
+        self.chk_ducking.Bind(wx.EVT_CHECKBOX, self.OnToggleDucking)
+        self.chk_mon_mic.Bind(wx.EVT_CHECKBOX, self.OnToggleMonMic)
+
+        self.slider_music.Bind(wx.EVT_SLIDER, self.OnSliderMusic)
+        self.slider_tandas.Bind(wx.EVT_SLIDER, self.OnSliderTandas)
+        self.slider_mic.Bind(wx.EVT_SLIDER, self.OnSliderMic)
+        self.slider_mon.Bind(wx.EVT_SLIDER, self.OnSliderMon)
+
+        self.Bind(wx.EVT_CLOSE, self.OnClose)
+
+    def CreateMenuBar(self):
+        menubar = wx.MenuBar()
+
+        # Menú Archivo
+        menu_file = wx.Menu()
+        menu_file.Append(ID_ADD_FILES, "&Añadir archivos de audio...\tCtrl+O", "Añade canciones a la lista de reproducción")
+        menu_file.Append(ID_CLEAR_LIST, "&Limpiar lista de reproducción", "Elimina todas las canciones de la lista")
+        menu_file.AppendSeparator()
+        item_exit = menu_file.Append(wx.ID_EXIT, "&Salir del programa\tAlt+F4", "Cierra el transmisor de radio")
+        menubar.Append(menu_file, "&Archivo")
+
+        # Menú Emisión
+        menu_stream = wx.Menu()
+        menu_stream.Append(ID_TRANSMIT, "&Transmitir / Detener transmisión\tF5", "Alterna la transmisión en vivo")
+        menu_stream.Append(ID_MIC, "&Abrir / Silenciar Micrófono\tF6", "Alterna el micrófono al aire")
+        menu_stream.Append(ID_DUCKING, "A&tenuación automática de música (Ducking)\tCtrl+D", "Alterna la atenuación de música al hablar")
+        menu_stream.AppendSeparator()
+        menu_stream.Append(ID_CONFIG_SERVER, "&Configuración del Servidor de Transmisión...\tF2", "Configura Servidor Local o Icecast")
+        menubar.Append(menu_stream, "&Emisión")
+
+        # Menú Audio
+        menu_audio = wx.Menu()
+        menu_audio.Append(ID_CONFIG_DEVICES, "&Dispositivos de Entrada y Salida (Tarjetas de sonido)...\tF3", "Selecciona micrófono y auriculares")
+        menu_audio.AppendSeparator()
+        menu_audio.Append(ID_VOL_MUSIC_UP, "Subir volumen de música (+5%)\tCtrl+Up")
+        menu_audio.Append(ID_VOL_MUSIC_DOWN, "Bajar volumen de música (-5%)\tCtrl+Down")
+        menu_audio.Append(ID_VOL_MIC_UP, "Subir volumen de micrófono (+5%)\tAlt+Up")
+        menu_audio.Append(ID_VOL_MIC_DOWN, "Bajar volumen de micrófono (-5%)\tAlt+Down")
+        menu_audio.Append(ID_VOL_MON_UP, "Subir volumen de monitoreo (+5%)\tShift+Up")
+        menu_audio.Append(ID_VOL_MON_DOWN, "Bajar volumen de monitoreo (-5%)\tShift+Down")
+        menubar.Append(menu_audio, "A&udio")
+
+        # Menú Ayuda
+        menu_help = wx.Menu()
+        menu_help.Append(ID_HELP_SHORTCUTS, "&Atajos de Teclado y Accesibilidad...\tF1", "Abre la guía de ayuda accesible")
+        item_about = menu_help.Append(wx.ID_ABOUT, "Acerca &de Radio Broadcaster...", "Información de la aplicación")
+        menubar.Append(menu_help, "A&yuda")
+
+        self.SetMenuBar(menubar)
+
+        # Enlace de eventos de menú
+        self.Bind(wx.EVT_MENU, self.OnToggleBroadcast, id=ID_TRANSMIT)
+        self.Bind(wx.EVT_MENU, self.OnToggleMic, id=ID_MIC)
+        self.Bind(wx.EVT_MENU, self.OnToggleDucking, id=ID_DUCKING)
+        self.Bind(wx.EVT_MENU, self.OnConfigServer, id=ID_CONFIG_SERVER)
+        self.Bind(wx.EVT_MENU, self.OnConfigDevices, id=ID_CONFIG_DEVICES)
+        self.Bind(wx.EVT_MENU, self.OnAddFiles, id=ID_ADD_FILES)
+        self.Bind(wx.EVT_MENU, self.OnClearList, id=ID_CLEAR_LIST)
+        self.Bind(wx.EVT_MENU, self.OnHelp, id=ID_HELP_SHORTCUTS)
+        self.Bind(wx.EVT_MENU, lambda e: self.Close(), item_exit)
+        self.Bind(wx.EVT_MENU, self.OnAbout, item_about)
+
+        # Atajos de volumen en menú
+        self.Bind(wx.EVT_MENU, lambda e: self.AdjustVolume("music", +5), id=ID_VOL_MUSIC_UP)
+        self.Bind(wx.EVT_MENU, lambda e: self.AdjustVolume("music", -5), id=ID_VOL_MUSIC_DOWN)
+        self.Bind(wx.EVT_MENU, lambda e: self.AdjustVolume("mic", +5), id=ID_VOL_MIC_UP)
+        self.Bind(wx.EVT_MENU, lambda e: self.AdjustVolume("mic", -5), id=ID_VOL_MIC_DOWN)
+        self.Bind(wx.EVT_MENU, lambda e: self.AdjustVolume("mon", +5), id=ID_VOL_MON_UP)
+        self.Bind(wx.EVT_MENU, lambda e: self.AdjustVolume("mon", -5), id=ID_VOL_MON_DOWN)
+
+    def SetupAccelerators(self):
+        """Configura la tabla de aceleradores globales para acceso instantáneo con teclado."""
+        entries = [
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F1, ID_HELP_SHORTCUTS),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F2, ID_CONFIG_SERVER),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F3, ID_CONFIG_DEVICES),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F5, ID_TRANSMIT),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F6, ID_MIC),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F7, ID_PLAY_PAUSE),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F8, ID_STOP),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F9, ID_NEXT),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F10, ID_PREV),
+            wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('O'), ID_ADD_FILES),
+            wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('D'), ID_DUCKING),
+            wx.AcceleratorEntry(wx.ACCEL_CTRL, wx.WXK_UP, ID_VOL_MUSIC_UP),
+            wx.AcceleratorEntry(wx.ACCEL_CTRL, wx.WXK_DOWN, ID_VOL_MUSIC_DOWN),
+            wx.AcceleratorEntry(wx.ACCEL_ALT, wx.WXK_UP, ID_VOL_MIC_UP),
+            wx.AcceleratorEntry(wx.ACCEL_ALT, wx.WXK_DOWN, ID_VOL_MIC_DOWN),
+            wx.AcceleratorEntry(wx.ACCEL_SHIFT, wx.WXK_UP, ID_VOL_MON_UP),
+            wx.AcceleratorEntry(wx.ACCEL_SHIFT, wx.WXK_DOWN, ID_VOL_MON_DOWN),
+        ]
+        accel = wx.AcceleratorTable(entries)
+        self.SetAcceleratorTable(accel)
+
+    def SetupTimer(self):
+        """Temporizador periódico (250 ms) para refrescar tiempo y oyentes."""
+        self.timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.OnTimerTick, self.timer)
+        self.timer.Start(250)
+
+    # -------------------------------------------------------------
+    # Gestión de Emisión y Micrófono
+    # -------------------------------------------------------------
+
+    def OnToggleBroadcast(self, event):
+        """Inicia o detiene la transmisión de radio."""
+        is_active, msg, urls = self.engine.toggle_broadcast()
+
+        if is_active:
+            self._was_broadcasting = True
+            self._current_stream_urls = list(urls) if urls else []
+            self.btn_share_url.Enable(bool(self._current_stream_urls))
+            self.btn_broadcast.SetLabel("&Detener Emisión (F5)")
+            setup_accessible_control(self.btn_broadcast, "Detener Emisión (F5)", "Detiene la transmisión en vivo.")
+            self.SetTitle("Radio Broadcaster Accesible - [¡EN EL AIRE!]")
+            url_str = " | ".join(urls) if urls else "Conectado a Icecast"
+            self.lbl_stream_url.SetLabel(f"URL de escucha en vivo: {url_str}")
+            self.statusbar.SetStatusText("Emisión: EN EL AIRE", 0)
+            self.speaker.announce(f"Transmisión iniciada. {url_str}", sound_cue="stream_start")
+        else:
+            self._was_broadcasting = False
+            self._current_stream_urls = []
+            self.btn_share_url.Disable()
+            self.btn_broadcast.SetLabel("&Transmitir en Vivo (F5)")
+            setup_accessible_control(self.btn_broadcast, "Transmitir en Vivo (F5)", "Inicia la transmisión hacia los oyentes.")
+            self.SetTitle("Radio Broadcaster Accesible - [Detenido]")
+            self.lbl_stream_url.SetLabel("URL para oyentes: (Emisión detenida)")
+            self.statusbar.SetStatusText("Emisión: Detenida", 0)
+            self.speaker.announce("Transmisión detenida", sound_cue="stream_stop")
+
+    def OnShareUrl(self, event):
+        """Copia al portapapeles la URL de la emisión en vivo para compartirla."""
+        if not self._current_stream_urls:
+            self.speaker.announce("No hay ninguna emisión activa para compartir.", interrupt=True)
+            return
+
+        url_to_copy = "\n".join(self._current_stream_urls)
+        if wx.TheClipboard.Open():
+            try:
+                wx.TheClipboard.SetData(wx.TextDataObject(url_to_copy))
+                wx.TheClipboard.Flush()
+            finally:
+                wx.TheClipboard.Close()
+            self.speaker.announce(f"URL copiada al portapapeles: {url_to_copy}", interrupt=True)
+        else:
+            self.speaker.announce(
+                "No se pudo acceder al portapapeles para copiar la URL.",
+                sound_cue="error",
+                interrupt=True,
+            )
+
+    def OnToggleMic(self, event):
+        """Abre o silencia el micrófono con confirmación sonora."""
+        is_open = self.engine.toggle_mic()
+        if is_open:
+            self.btn_mic.SetLabel("&Silenciar Micrófono (F6)")
+            setup_accessible_control(self.btn_mic, "Silenciar Micrófono (F6)", "Cierra el micrófono.")
+            self.statusbar.SetStatusText("Micrófono: ABIERTO (Al aire)", 1)
+            self.speaker.announce("Micrófono abierto, estás al aire", sound_cue="mic_on", interrupt=True)
+        else:
+            self.btn_mic.SetLabel("&Abrir Micrófono (F6)")
+            setup_accessible_control(self.btn_mic, "Abrir Micrófono (F6)", "Abre el micrófono para salir al aire.")
+            self.statusbar.SetStatusText("Micrófono: Silenciado", 1)
+            self.speaker.announce("Micrófono silenciado", sound_cue="mic_off", interrupt=True)
+
+    def OnToggleDucking(self, event):
+        """
+        Alterna la atenuación automática de música.
+        Maneja correctamente tanto el clic sobre el checkbox como el atajo de menú Ctrl+D.
+        """
+        if event and hasattr(event, "GetEventType") and event.GetEventType() == wx.wxEVT_MENU:
+            new_val = not self.chk_ducking.GetValue()
+            self.chk_ducking.SetValue(new_val)
+        else:
+            new_val = self.chk_ducking.GetValue()
+
+        self.engine.set_ducking(new_val)
+        cue = "ducking_on" if new_val else "ducking_off"
+        state_str = "activada" if new_val else "desactivada"
+        self.speaker.announce(f"Atenuación automática de música {state_str}", sound_cue=cue)
+
+    def OnToggleMonMic(self, event):
+        """Activa o desactiva la auto-escucha de micrófono en monitoreo."""
+        val = self.chk_mon_mic.GetValue()
+        self.engine.set_monitor_mic(val)
+        state_str = "activada" if val else "desactivada"
+        self.speaker.announce(f"Auto-escucha de micrófono en auriculares {state_str}")
+
+    # -------------------------------------------------------------
+    # Gestión de Volúmenes Independientes
+    # -------------------------------------------------------------
+
+    def OnSliderMusic(self, event):
+        val = self.slider_music.GetValue()
+        self.engine.set_music_volume(val)
+        self.lbl_v_music_val.SetLabel(f"{val} %")
+        setup_accessible_control(self.slider_music, f"Volumen de música: {val}%")
+
+    def OnSliderTandas(self, event):
+        val = self.slider_tandas.GetValue()
+        self.engine.set_tandas_volume(val)
+        self.lbl_v_tandas_val.SetLabel(f"{val} %")
+        setup_accessible_control(self.slider_tandas, f"Volumen de tandas: {val}%")
+
+    def OnSliderMic(self, event):
+        val = self.slider_mic.GetValue()
+        self.engine.set_mic_volume(val)
+        self.lbl_v_mic_val.SetLabel(f"{val} %")
+        setup_accessible_control(self.slider_mic, f"Volumen de micrófono: {val}%")
+
+    def OnSliderMon(self, event):
+        val = self.slider_mon.GetValue()
+        self.engine.set_monitor_volume(val)
+        self.lbl_v_mon_val.SetLabel(f"{val} %")
+        setup_accessible_control(self.slider_mon, f"Volumen de monitoreo: {val}%")
+
+    def AdjustVolume(self, source: str, delta: int):
+        """Ajusta el volumen en saltos de 5% mediante atajos de teclado y lo verbaliza."""
+        if source == "music":
+            cur = self.slider_music.GetValue()
+            new_val = max(0, min(100, cur + delta))
+            self.slider_music.SetValue(new_val)
+            self.OnSliderMusic(None)
+            self.speaker.announce(f"Música: {new_val}%", sound_cue="volume_change", interrupt=True)
+        elif source == "mic":
+            cur = self.slider_mic.GetValue()
+            new_val = max(0, min(150, cur + delta))
+            self.slider_mic.SetValue(new_val)
+            self.OnSliderMic(None)
+            self.speaker.announce(f"Micrófono: {new_val}%", sound_cue="volume_change", interrupt=True)
+        elif source == "mon":
+            cur = self.slider_mon.GetValue()
+            new_val = max(0, min(100, cur + delta))
+            self.slider_mon.SetValue(new_val)
+            self.OnSliderMon(None)
+            self.speaker.announce(f"Monitoreo: {new_val}%", sound_cue="volume_change", interrupt=True)
+
+    # -------------------------------------------------------------
+    # Reproductor y Lista de Pistas
+    # -------------------------------------------------------------
+
+    def OnAddFiles(self, event):
+        self.music_panel.OnAddFiles(event)
+
+    def OnPlayPause(self, event):
+        self.music_panel.OnPlayPause(event)
+
+    def OnStop(self, event):
+        self.music_panel.OnStop(event)
+
+    def OnNext(self, event):
+        self.music_panel.OnNext(event)
+
+    def OnPrev(self, event):
+        self.music_panel.OnPrev(event)
+
+    def OnRemoveFile(self, event):
+        self.music_panel.OnRemoveFile(event)
+
+    def OnClearList(self, event):
+        self.music_panel.OnClearList(event)
+
+    def OnEngineTrackChanged(self):
+        wx.CallAfter(self.music_panel.update_status)
+
+    def OnEngineError(self, message: str):
+        """Callback invocado ante errores del reproductor."""
+        wx.CallAfter(self.speaker.announce, f"Atención: {message}", "error")
+
+    def OnEngineDisconnect(self, reason: str):
+        """Callback invocado si la conexión con el servidor cae inesperadamente."""
+        wx.CallAfter(self._handle_unexpected_stream_drop, reason)
+
+    def _handle_unexpected_stream_drop(self, reason: str):
+        self._was_broadcasting = False
+        self._current_stream_urls = []
+        self.btn_share_url.Disable()
+        self.btn_broadcast.SetLabel("&Transmitir en Vivo (F5)")
+        setup_accessible_control(self.btn_broadcast, "Transmitir en Vivo (F5)", "Inicia la transmisión hacia los oyentes.")
+        self.SetTitle("Radio Broadcaster Accesible - [Detenido]")
+        self.lbl_stream_url.SetLabel("URL para oyentes: (Emisión desconectada)")
+        self.statusbar.SetStatusText("Emisión: Desconectada", 0)
+        self.speaker.announce(f"Aviso importante: La transmisión se ha detenido. {reason}", sound_cue="error")
+
+    # -------------------------------------------------------------
+    # Temporizador y Actualizaciones Periódicas
+    # -------------------------------------------------------------
+
+    def OnTimerTick(self, event):
+        # 1. Supervisar estado de emisión y detectar desconexiones silenciosas
+        is_broadcasting_now = self.engine.broadcaster.is_broadcasting()
+
+        if self._was_broadcasting and not is_broadcasting_now:
+            # La emisión se cayó inesperadamente en segundo plano
+            self._handle_unexpected_stream_drop("Conexión perdida.")
+        elif is_broadcasting_now:
+            self._was_broadcasting = True
+            listeners = self.engine.broadcaster.get_listener_count()
+            listener_text = f" ({listeners} oyentes)" if listeners > 0 else ""
+            self.statusbar.SetStatusText(f"Emisión: EN EL AIRE{listener_text}", 0)
+
+        # 2. Actualizar estado de reproductores (Música y Tandas)
+        self.music_panel.update_status()
+        self.tandas_panel.update_status()
+        if self.engine.player.is_playing:
+            cur, tot, name = self.engine.player.get_progress()
+            cur_str = f"{int(cur // 60):02d}:{int(cur % 60):02d}"
+            self.statusbar.SetStatusText(f"Música: {name} ({cur_str})", 2)
+
+    # -------------------------------------------------------------
+    # Diálogos de Configuración y Ayuda
+    # -------------------------------------------------------------
+
+    def OnConfigServer(self, event):
+        """Abre la ventana de configuración del servidor."""
+        dlg = ServerConfigDialog(self, self.config)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def OnConfigDevices(self, event):
+        """Abre la ventana de configuración de tarjetas de sonido."""
+        dlg = DevicesDialog(self, self.config, self.engine)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def OnHelp(self, event):
+        """Abre la guía accesible de atajos de teclado."""
+        dlg = HelpDialog(self)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def OnAbout(self, event):
+        """Muestra información sobre la aplicación."""
+        info = wx.adv.AboutDialogInfo()
+        info.SetName("Radio Broadcaster Accesible")
+        info.SetVersion("1.0.0")
+        info.SetDescription(
+            "Emisora y mezclador de radio accesible con wxPython.\n"
+            "Diseñado para transmisiones en vivo con lectores de pantalla.\n"
+            "Permite transmitir música local y micrófono con volúmenes independientes,\n"
+            "atenuación automática (Ducking) y compatibilidad con Icecast 2 y Servidor Local."
+        )
+        info.SetCopyright("(C) 2026 - Accesibilidad para Todos")
+        wx.adv.AboutBox(info)
+
+    def set_status(self, text: str):
+        """Permite que el módulo de accesibilidad actualice la barra de estado de forma segura."""
+        if hasattr(self, "statusbar") and self.statusbar:
+            self.statusbar.SetStatusText(text, 0)
+
+    def OnClose(self, event):
+        """Cierre limpio de recursos de audio y guardado final."""
+        if self.timer.IsRunning():
+            self.timer.Stop()
+        self.engine.stop()
+        self.config.save()
+        self.Destroy()
