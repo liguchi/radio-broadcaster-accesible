@@ -267,6 +267,7 @@ class MainFrame(wx.Frame):
         # -------------------------------------------------------------
         self.btn_broadcast.Bind(wx.EVT_BUTTON, self.OnToggleBroadcast)
         self.btn_mic.Bind(wx.EVT_BUTTON, self.OnToggleMic)
+        self.btn_mic_effects.Bind(wx.EVT_BUTTON, self.OnMicEffects)
         self.chk_karaoke.Bind(wx.EVT_CHECKBOX, self.OnToggleKaraoke)
         self.Bind(wx.EVT_MENU, self.OnToggleKaraoke, id=ID_KARAOKE)
         self.btn_share_url.Bind(wx.EVT_BUTTON, self.OnShareUrl)

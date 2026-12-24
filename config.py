@@ -45,6 +45,10 @@ class AppConfig:
         # Modo de reproducción de música ("loop_all", "repeat_one", "shuffle", "stop_after")
         "playback_mode": "loop_all",
         "tandas_playback_mode": "stop_after",
+        # Fade In / Fade Out del reproductor de música
+        "fade_enabled": True,
+        "fade_in_ms": 1500,
+        "fade_out_ms": 2000,
         # Preferencias de accesibilidad
         "sound_cues": True,
         "speech_enabled": True,

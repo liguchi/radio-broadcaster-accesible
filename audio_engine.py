@@ -47,6 +47,51 @@ class TrackPlayer:
         self.on_track_end = on_track_end
         self.on_error = on_error
 
+        # Configuración de Fade In / Fade Out
+        self.fade_enabled: bool = False
+        self.fade_in_ms: int = 1500
+        self.fade_out_ms: int = 2000
+        self._fade_gain: float = 1.0
+        self._fade_state: str = "none"  # "none", "in", "out_stop", "out_pause", "out_eof"
+        self._fade_step_per_frame: float = 0.0
+
+    def set_fade(self, enabled: bool, fade_in_ms: Optional[int] = None, fade_out_ms: Optional[int] = None) -> None:
+        """Configura el fade in y fade out del reproductor."""
+        with self._lock:
+            self.fade_enabled = bool(enabled)
+            if fade_in_ms is not None:
+                self.fade_in_ms = max(0, int(fade_in_ms))
+            if fade_out_ms is not None:
+                self.fade_out_ms = max(0, int(fade_out_ms))
+            if not self.fade_enabled:
+                self._fade_state = "none"
+                self._fade_gain = 1.0
+                self._fade_step_per_frame = 0.0
+
+    def _start_fade_in_unlocked(self) -> None:
+        """Inicia un fade in si está habilitado."""
+        if self.fade_enabled and self.fade_in_ms > 0:
+            self._fade_gain = 0.0
+            self._fade_state = "in"
+            fade_frames = max(1, int(SAMPLE_RATE * self.fade_in_ms / 1000.0))
+            self._fade_step_per_frame = 1.0 / fade_frames
+        else:
+            self._fade_gain = 1.0
+            self._fade_state = "none"
+            self._fade_step_per_frame = 0.0
+
+    def _start_fade_out_unlocked(self, target_state: str, duration_ms: Optional[int] = None) -> None:
+        """Inicia un fade out hacia el estado objetivo ('out_stop', 'out_pause', 'out_eof')."""
+        ms = self.fade_out_ms if duration_ms is None else duration_ms
+        if self.fade_enabled and ms > 0 and self._fade_gain > 0.0:
+            self._fade_state = target_state
+            fade_frames = max(1, int(SAMPLE_RATE * ms / 1000.0))
+            self._fade_step_per_frame = self._fade_gain / fade_frames
+        else:
+            self._fade_state = "none"
+            self._fade_gain = 1.0
+            self._fade_step_per_frame = 0.0
+
     def set_playlist(self, tracks: List[str], start_index: int = 0) -> None:
         """Establece la lista de reproducción."""
         with self._lock:
@@ -95,11 +140,13 @@ class TrackPlayer:
                 self.is_playing = True
                 self.is_paused = False
                 self._is_advancing = False
+                self._start_fade_in_unlocked()
                 return True
 
             if self.is_paused and self._current_file is not None:
                 self.is_playing = True
                 self.is_paused = False
+                self._start_fade_in_unlocked()
                 return True
 
             if self.current_index < 0 or self.current_index >= len(self.playlist):
@@ -111,20 +158,36 @@ class TrackPlayer:
             self.is_playing = True
             self.is_paused = False
             self._is_advancing = False
+            self._start_fade_in_unlocked()
             return True
 
     def pause(self) -> None:
         """Pone en pausa o reanuda la reproducción."""
         with self._lock:
-            if self.is_playing:
-                self.is_paused = not self.is_paused
+            if not self.is_playing:
+                return
+            if self.is_paused:
+                self.is_paused = False
+                self._start_fade_in_unlocked()
+            else:
+                if self.fade_enabled and self.fade_out_ms > 0 and self._fade_state != "out_pause":
+                    self._start_fade_out_unlocked("out_pause")
+                else:
+                    self.is_paused = True
+                    self._fade_state = "none"
+                    self._fade_gain = 1.0
 
     def stop(self) -> None:
         """Detiene la reproducción y cierra el archivo para liberar recursos."""
         with self._lock:
+            if self.is_playing and not self.is_paused and self.fade_enabled and self.fade_out_ms > 0 and self._fade_state != "out_stop":
+                self._start_fade_out_unlocked("out_stop")
+                return
             self.is_playing = False
             self.is_paused = False
             self._is_advancing = False
+            self._fade_state = "none"
+            self._fade_gain = 1.0
             self._close_file_unlocked()
 
     def next_track(self) -> bool:
@@ -159,6 +222,8 @@ class TrackPlayer:
             self.is_playing = success
             self.is_paused = False
             self._is_advancing = False
+            if success:
+                self._start_fade_in_unlocked()
             return success
 
     def prev_track(self) -> bool:
@@ -186,6 +251,8 @@ class TrackPlayer:
             self.is_playing = success
             self.is_paused = False
             self._is_advancing = False
+            if success:
+                self._start_fade_in_unlocked()
             return success
 
     def seek(self, seconds: float) -> None:
@@ -312,8 +379,50 @@ class TrackPlayer:
                     data = np.vstack((data, pad)) if len(data) > 0 else pad
                     is_eof = True
 
+                # Iniciar fade out automático antes del final de la pista
+                if (
+                    self.fade_enabled
+                    and self.fade_out_ms > 0
+                    and self._fade_state == "none"
+                    and self._total_frames > 0
+                ):
+                    remaining_orig = max(0, self._total_frames - self._current_frames_read)
+                    remaining_out_frames = int(round(remaining_orig * SAMPLE_RATE / max(1, self._orig_sr)))
+                    fade_out_frames = max(1, int(SAMPLE_RATE * self.fade_out_ms / 1000.0))
+                    if remaining_out_frames <= fade_out_frames:
+                        self._fade_state = "out_eof"
+                        self._fade_step_per_frame = self._fade_gain / max(1, remaining_out_frames)
+
+                # Aplicar envolvente de fade in / fade out
+                if self._fade_state == "in":
+                    gains = self._fade_gain + np.arange(1, num_frames + 1, dtype=np.float32) * self._fade_step_per_frame
+                    gains = np.clip(gains, 0.0, 1.0)
+                    self._fade_gain = float(gains[-1])
+                    data = data * gains[:, np.newaxis]
+                    if self._fade_gain >= 1.0:
+                        self._fade_state = "none"
+                elif self._fade_state in ("out_stop", "out_pause", "out_eof"):
+                    gains = self._fade_gain - np.arange(1, num_frames + 1, dtype=np.float32) * self._fade_step_per_frame
+                    gains = np.clip(gains, 0.0, 1.0)
+                    self._fade_gain = float(gains[-1])
+                    data = data * gains[:, np.newaxis]
+                    if self._fade_gain <= 0.0:
+                        if self._fade_state == "out_stop":
+                            self.is_playing = False
+                            self.is_paused = False
+                            self._is_advancing = False
+                            self._fade_state = "none"
+                            self._fade_gain = 1.0
+                            self._close_file_unlocked()
+                        elif self._fade_state == "out_pause":
+                            self.is_paused = True
+                            self._fade_state = "none"
+                            self._fade_gain = 1.0
+                        elif self._fade_state == "out_eof":
+                            self._fade_state = "none"
+
                 # Disparo único y seguro de avance de pista
-                if is_eof and not self._is_advancing:
+                if is_eof and not self._is_advancing and self.is_playing:
                     self._is_advancing = True
                     threading.Thread(target=self._advance_on_eof, daemon=True).start()
 
@@ -569,6 +678,11 @@ class AudioEngine:
     def __init__(self, config):
         self.config = config
         self.player = TrackPlayer(on_track_end=self._on_track_ended, on_error=self._on_player_error)
+        self.player.set_fade(
+            self.config.get("fade_enabled", True),
+            self.config.get("fade_in_ms", 1500),
+            self.config.get("fade_out_ms", 2000),
+        )
         self.tandas_player = TrackPlayer(on_track_end=self._on_tanda_ended, on_error=self._on_player_error)
         self.mic = MicCapture(device=self.config.get("input_device"))
         self.mic_effects = MicEffectsProcessor(SAMPLE_RATE)

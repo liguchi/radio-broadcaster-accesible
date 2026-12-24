@@ -114,6 +114,52 @@ class PlaylistPanel(wx.Panel):
         row_mode.Add(self.cb_mode, 0)
         sizer.Add(row_mode, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 
+        # Fila 4: Fade In / Fade Out (solo para reproductor de música)
+        if self.config_playlist_key == "playlist":
+            row_fade = wx.BoxSizer(wx.HORIZONTAL)
+            self.chk_fade = wx.CheckBox(box, label="Fade In / Out")
+            fade_enabled = bool(self.config.get("fade_enabled", True))
+            self.chk_fade.SetValue(fade_enabled)
+            setup_accessible_control(
+                self.chk_fade,
+                "Activar Fade In y Fade Out",
+                "Suaviza el inicio y el final de las pistas para evitar silencios al transmitir.",
+            )
+
+            lbl_fi = wx.StaticText(box, label="In (ms):")
+            self.spin_fade_in = wx.SpinCtrl(
+                box,
+                min=0,
+                max=10000,
+                initial=int(self.config.get("fade_in_ms", 1500)),
+                size=(75, -1),
+            )
+            setup_accessible_control(self.spin_fade_in, "Duración de Fade In en milisegundos")
+
+            lbl_fo = wx.StaticText(box, label="Out (ms):")
+            self.spin_fade_out = wx.SpinCtrl(
+                box,
+                min=0,
+                max=10000,
+                initial=int(self.config.get("fade_out_ms", 2000)),
+                size=(75, -1),
+            )
+            setup_accessible_control(self.spin_fade_out, "Duración de Fade Out en milisegundos")
+
+            self.spin_fade_in.Enable(fade_enabled)
+            self.spin_fade_out.Enable(fade_enabled)
+
+            row_fade.Add(self.chk_fade, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            row_fade.Add(lbl_fi, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+            row_fade.Add(self.spin_fade_in, 0, wx.RIGHT, 10)
+            row_fade.Add(lbl_fo, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+            row_fade.Add(self.spin_fade_out, 0)
+            sizer.Add(row_fade, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+
+            self.chk_fade.Bind(wx.EVT_CHECKBOX, self.OnFadeChanged)
+            self.spin_fade_in.Bind(wx.EVT_SPINCTRL, self.OnFadeChanged)
+            self.spin_fade_out.Bind(wx.EVT_SPINCTRL, self.OnFadeChanged)
+
         # Lista de pistas
         self.listbox = wx.ListBox(box, style=wx.LB_SINGLE | wx.LB_NEEDED_SB)
         setup_accessible_control(
@@ -321,6 +367,17 @@ class PlaylistPanel(wx.Panel):
             self.player.playback_mode = chosen
             self.config.set(self.config_mode_key, chosen)
             self._speak(f"Modo de {self.label_name}: {self.cb_mode.GetStringSelection()}")
+
+    def OnFadeChanged(self, event=None) -> None:
+        enabled = self.chk_fade.GetValue()
+        fade_in_ms = self.spin_fade_in.GetValue()
+        fade_out_ms = self.spin_fade_out.GetValue()
+        self.spin_fade_in.Enable(enabled)
+        self.spin_fade_out.Enable(enabled)
+        self.player.set_fade(enabled, fade_in_ms, fade_out_ms)
+        self.config.set("fade_enabled", enabled)
+        self.config.set("fade_in_ms", fade_in_ms)
+        self.config.set("fade_out_ms", fade_out_ms)
 
     def OnListboxActivate(self, event=None) -> None:
         sel = self.listbox.GetSelection()
