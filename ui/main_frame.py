@@ -44,10 +44,18 @@ ID_VOL_MON_DOWN = 2019
 ID_SHARE_URL = 2020
 ID_MIC_EFFECTS = 2021
 ID_EVENTS = 2022
+ID_RECORD = 2023
+ID_HISTORY = 2024
+ID_AUTODJ = 2025
+ID_NORMALIZE = 2026
+ID_SCENE_LIVE = 2027
+ID_SCENE_MUSIC = 2028
+ID_SCENE_INTERVIEW = 2029
 ID_KARAOKE = 2022
 ID_EXPORT_PROFILE = 2023
 ID_IMPORT_PROFILE = 2024
 ID_SOUNDBOARD_BASE = 3000
+ID_PISADORES_BASE = 4000
 
 
 class MainFrame(wx.Frame):
@@ -269,6 +277,19 @@ class MainFrame(wx.Frame):
         sizer_sb.Add(self.soundboard_panel, 1, wx.EXPAND | wx.ALL, 4)
         main_sizer.Add(sizer_sb, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
+        # Panel de Gestor de Pisadores (con ducking automático y atajos)
+        box_pis = wx.StaticBox(panel, label="Gestor de &Pisadores (con atenuación automática)")
+        sizer_pis = wx.StaticBoxSizer(box_pis, wx.VERTICAL)
+        self.pisadores_panel = SoundboardPanel(
+            box_pis,
+            self.engine,
+            self.config,
+            on_shortcuts_changed=self.SetupAccelerators,
+            board_attr="pisadores",
+        )
+        sizer_pis.Add(self.pisadores_panel, 1, wx.EXPAND | wx.ALL, 4)
+        main_sizer.Add(sizer_pis, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
         panel.SetSizer(main_sizer)
 
         # -------------------------------------------------------------
@@ -311,12 +332,23 @@ class MainFrame(wx.Frame):
         menu_stream.Append(ID_DUCKING, "A&tenuación automática de música (Ducking)\tCtrl+D", "Alterna la atenuación de música al hablar")
         menu_stream.AppendSeparator()
         menu_stream.Append(ID_CONFIG_SERVER, "&Configuración del Servidor de Transmisión...\tF2", "Configura Servidor Local o Icecast")
-        menu_stream.Append(ID_EVENTS, "Gestor de &Eventos...\tF4", "Programa eventos automáticos por horario")
+        menu_stream.Append(ID_EVENTS, "Gestor de &Eventos...\tF7", "Programa eventos automáticos por horario")
+        menu_stream.Append(ID_RECORD, "&Grabar Programa (WAV)...\tF8", "Graba la mezcla final de transmisión a un archivo WAV")
+        self.menu_item_autodj = menu_stream.AppendCheckItem(ID_AUTODJ, "Modo &Auto-DJ (Tanda cada 3 canciones)", "Inserta una tanda automáticamente cada N canciones")
+        self.menu_item_autodj.Check(bool(self.config.get("autodj_enabled", False)))
+        menu_stream.Append(ID_HISTORY, "Ver &Historial de Emisión...", "Muestra el registro de pistas emitidas")
         menubar.Append(menu_stream, "&Emisión")
 
         # Menú Audio
         menu_audio = wx.Menu()
         menu_audio.Append(ID_CONFIG_DEVICES, "&Dispositivos de Entrada y Salida (Tarjetas de sonido)...\tF3", "Selecciona micrófono y auriculares")
+        menu_audio.AppendSeparator()
+        self.menu_item_norm = menu_audio.AppendCheckItem(ID_NORMALIZE, "&Normalización Automática de Pistas (AGC)", "Nivela el volumen entre canciones")
+        self.menu_item_norm.Check(bool(self.config.get("auto_normalize", True)))
+        menu_audio.AppendSeparator()
+        menu_audio.Append(ID_SCENE_LIVE, "Escena Rápida: &Programa en Vivo", "Activa ducking y desactiva karaoke")
+        menu_audio.Append(ID_SCENE_MUSIC, "Escena Rápida: &Música Continua", "Activa Auto-DJ y desactiva micrófono")
+        menu_audio.Append(ID_SCENE_INTERVIEW, "Escena Rápida: &Entrevista", "Activa ducking y normalización")
         menu_audio.AppendSeparator()
         menu_audio.Append(ID_VOL_MUSIC_UP, "Subir volumen de música (+5%)\tCtrl+Up")
         menu_audio.Append(ID_VOL_MUSIC_DOWN, "Bajar volumen de música (-5%)\tCtrl+Down")
@@ -340,6 +372,13 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self.OnToggleDucking, id=ID_DUCKING)
         self.Bind(wx.EVT_MENU, self.OnConfigServer, id=ID_CONFIG_SERVER)
         self.Bind(wx.EVT_MENU, self.OnEvents, id=ID_EVENTS)
+        self.Bind(wx.EVT_MENU, self.OnToggleRecord, id=ID_RECORD)
+        self.Bind(wx.EVT_MENU, self.OnToggleAutoDJ, id=ID_AUTODJ)
+        self.Bind(wx.EVT_MENU, self.OnShowHistory, id=ID_HISTORY)
+        self.Bind(wx.EVT_MENU, self.OnToggleNormalize, id=ID_NORMALIZE)
+        self.Bind(wx.EVT_MENU, lambda e: self.ApplyScene("live"), id=ID_SCENE_LIVE)
+        self.Bind(wx.EVT_MENU, lambda e: self.ApplyScene("music"), id=ID_SCENE_MUSIC)
+        self.Bind(wx.EVT_MENU, lambda e: self.ApplyScene("interview"), id=ID_SCENE_INTERVIEW)
         self.Bind(wx.EVT_MENU, self.OnConfigDevices, id=ID_CONFIG_DEVICES)
         self.Bind(wx.EVT_MENU, self.OnAddFiles, id=ID_ADD_FILES)
         self.Bind(wx.EVT_MENU, self.OnClearList, id=ID_CLEAR_LIST)
@@ -390,6 +429,16 @@ class MainFrame(wx.Frame):
                 entries.append(entry)
                 cmd_id = ID_SOUNDBOARD_BASE + idx
                 self.Bind(wx.EVT_MENU, lambda e, i=idx: self.engine.soundboard.play_sample(i), id=cmd_id)
+
+        for idx, sample in enumerate(self.engine.pisadores.samples):
+            sc = sample.get("shortcut", "")
+            if not sc:
+                continue
+            entry = self._parse_shortcut(sc, ID_PISADORES_BASE + idx)
+            if entry:
+                entries.append(entry)
+                cmd_id = ID_PISADORES_BASE + idx
+                self.Bind(wx.EVT_MENU, lambda e, i=idx: self.engine.pisadores.play_sample(i), id=cmd_id)
 
         accel = wx.AcceleratorTable(entries)
         self.SetAcceleratorTable(accel)
@@ -546,6 +595,65 @@ class MainFrame(wx.Frame):
         """Abre el Gestor de Eventos Programados."""
         with EventsDialog(self, self.event_manager, self.config) as dlg:
             dlg.ShowModal()
+
+    def OnToggleRecord(self, event=None):
+        """Inicia o detiene la grabación en vivo (WAV)."""
+        if self.engine.is_recording:
+            self.engine.stop_recording()
+            self.speaker.announce("Grabación detenida", interrupt=True)
+            return
+        from datetime import datetime
+        default_name = f"programa_{datetime.now().strftime('%Y%m%d_%H%M%S')}.wav"
+        dlg = wx.FileDialog(
+            self,
+            "Guardar grabación del programa",
+            defaultFile=default_name,
+            wildcard="Archivo WAV (*.wav)|*.wav",
+            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        )
+        if dlg.ShowModal() == wx.ID_OK:
+            path = dlg.GetPath()
+            if self.engine.start_recording(path):
+                self.speaker.announce("Grabación iniciada", interrupt=True)
+            else:
+                self.speaker.announce("Error al iniciar la grabación", interrupt=True)
+        dlg.Destroy()
+
+    def OnToggleAutoDJ(self, event=None):
+        enabled = self.menu_item_autodj.IsChecked()
+        self.config.set("autodj_enabled", enabled)
+        estado = "activado" if enabled else "desactivado"
+        self.speaker.announce(f"Modo Auto-DJ {estado}", interrupt=True)
+
+    def OnToggleNormalize(self, event=None):
+        enabled = self.menu_item_norm.IsChecked()
+        self.engine.player.auto_normalize = enabled
+        self.config.set("auto_normalize", enabled)
+        estado = "activada" if enabled else "desactivada"
+        self.speaker.announce(f"Normalización automática {estado}", interrupt=True)
+
+    def OnShowHistory(self, event=None):
+        history = "\n".join(self.engine.broadcast_history) if self.engine.broadcast_history else "No hay registros de emisión aún."
+        dlg = wx.MessageDialog(self, history, "Historial de Emisión", wx.OK | wx.ICON_INFORMATION)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def ApplyScene(self, scene: str):
+        if scene == "live":
+            self.engine.set_ducking(True)
+            self.engine.set_karaoke(False)
+            self.speaker.announce("Escena Programa en Vivo activada", interrupt=True)
+        elif scene == "music":
+            self.config.set("autodj_enabled", True)
+            self.menu_item_autodj.Check(True)
+            if self.engine.mic.is_mic_open:
+                self.OnToggleMic(None)
+            self.speaker.announce("Escena Música Continua activada", interrupt=True)
+        elif scene == "interview":
+            self.engine.set_ducking(True)
+            self.engine.player.auto_normalize = True
+            self.menu_item_norm.Check(True)
+            self.speaker.announce("Escena Entrevista activada", interrupt=True)
 
     def _on_scheduled_event(self, ev):
         """Notifica en la UI cuando se dispara un evento programado."""

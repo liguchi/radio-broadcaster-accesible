@@ -104,10 +104,18 @@ class ShortcutCaptureDialog(wx.Dialog):
 class SoundboardPanel(wx.Panel):
     """Panel de botonera de efectos con lista independiente y atajos configurables."""
 
-    def __init__(self, parent, engine, config, on_shortcuts_changed: Optional[Callable[[], None]] = None):
+    def __init__(
+        self,
+        parent,
+        engine,
+        config,
+        on_shortcuts_changed: Optional[Callable[[], None]] = None,
+        board_attr: str = "soundboard",
+    ):
         super().__init__(parent)
         self.engine = engine
         self.config = config
+        self.board = getattr(engine, board_attr)
         self.speaker = get_speaker()
         self.on_shortcuts_changed = on_shortcuts_changed
 
@@ -159,7 +167,7 @@ class SoundboardPanel(wx.Panel):
 
     def refresh_list(self):
         self.list_ctrl.DeleteAllItems()
-        for idx, item in enumerate(self.engine.soundboard.samples):
+        for idx, item in enumerate(self.board.samples):
             name = item.get("name", "Sin nombre")
             shortcut = item.get("shortcut", "") or "(Sin atajo)"
             path = item.get("path", "")
@@ -175,11 +183,11 @@ class SoundboardPanel(wx.Panel):
         if idx < 0:
             self.speaker.announce("Seleccioná un efecto de la lista primero.", interrupt=True)
             return
-        if not self.engine.soundboard.play_sample(idx):
+        if not self.board.play_sample(idx):
             self.speaker.announce("No se pudo reproducir el efecto.", sound_cue="error", interrupt=True)
 
     def OnStopAll(self, event):
-        self.engine.soundboard.stop_all()
+        self.board.stop_all()
         self.speaker.announce("Efectos detenidos", interrupt=True)
 
     def OnAdd(self, event):
@@ -194,7 +202,7 @@ class SoundboardPanel(wx.Panel):
                 paths = dlg.GetPaths()
                 for p in paths:
                     name = os.path.splitext(os.path.basename(p))[0]
-                    self.engine.soundboard.add_sample(name, p, "")
+                    self.board.add_sample(name, p, "")
                 self.refresh_list()
                 self.speaker.announce(f"Se agregaron {len(paths)} efectos a la botonera")
 
@@ -203,10 +211,10 @@ class SoundboardPanel(wx.Panel):
         if idx < 0:
             self.speaker.announce("Seleccioná un efecto para asignarle un atajo.", interrupt=True)
             return
-        sample = self.engine.soundboard.samples[idx]
+        sample = self.board.samples[idx]
         with ShortcutCaptureDialog(self, sample.get("name", ""), sample.get("shortcut", "")) as dlg:
             if dlg.ShowModal() == wx.ID_OK:
-                self.engine.soundboard.set_shortcut(idx, dlg.shortcut)
+                self.board.set_shortcut(idx, dlg.shortcut)
                 self.refresh_list()
                 if self.on_shortcuts_changed:
                     self.on_shortcuts_changed()
@@ -215,7 +223,7 @@ class SoundboardPanel(wx.Panel):
         idx = self._get_selected_index()
         if idx < 0:
             return
-        self.engine.soundboard.remove_sample(idx)
+        self.board.remove_sample(idx)
         self.refresh_list()
         if self.on_shortcuts_changed:
             self.on_shortcuts_changed()

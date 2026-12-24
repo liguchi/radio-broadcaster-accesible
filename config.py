@@ -85,6 +85,13 @@ class AppConfig:
         # Botonera de efectos / samples
         "soundboard_volume": 90,
         "soundboard_samples": [],  # Lista de dicts: {"name": str, "path": str, "shortcut": str}
+        # Gestor de pisadores (con ducking automático)
+        "pisadores_samples": [],   # Lista de dicts: {"name": str, "path": str, "shortcut": str}
+        # Normalización, Grabación y Auto-DJ
+        "auto_normalize": True,
+        "record_folder": "",
+        "autodj_enabled": False,
+        "autodj_every_n": 3,
         # Gestor de eventos programados
         "scheduled_events": [],
     }

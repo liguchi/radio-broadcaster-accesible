@@ -54,6 +54,8 @@ class TrackPlayer:
         self._fade_gain: float = 1.0
         self._fade_state: str = "none"  # "none", "in", "out_stop", "out_pause", "out_eof"
         self._fade_step_per_frame: float = 0.0
+        self.auto_normalize: bool = False
+        self._agc_gain: float = 1.0
 
     def set_fade(self, enabled: bool, fade_in_ms: Optional[int] = None, fade_out_ms: Optional[int] = None) -> None:
         """Configura el fade in y fade out del reproductor."""
@@ -373,6 +375,14 @@ class TrackPlayer:
                 elif data.shape[1] == 1:
                     data = np.column_stack((data[:, 0], data[:, 0]))
 
+                # Normalización automática suave (AGC)
+                if self.auto_normalize and len(data) > 0:
+                    rms = float(np.sqrt(np.mean(data * data) + 1e-12))
+                    if rms > 0.005:
+                        target_gain = min(2.5, max(0.3, 0.22 / rms))
+                        self._agc_gain += (target_gain - self._agc_gain) * 0.05
+                    data = np.clip(data * self._agc_gain, -1.0, 1.0)
+
                 # Rellenar con ceros si es el último fragmento
                 if len(data) < num_frames:
                     pad = np.zeros((num_frames - len(data), 2), dtype=np.float32)
@@ -570,8 +580,9 @@ class MicCapture:
 class SoundboardEngine:
     """Motor de botonera de efectos/samples para disparo instantáneo en tiempo real."""
 
-    def __init__(self, config):
+    def __init__(self, config, config_key: str = "soundboard_samples"):
         self.config = config
+        self.config_key = config_key
         self._lock = threading.Lock()
         self.samples: List[Dict[str, Any]] = []
         self._cache: Dict[str, np.ndarray] = {}
@@ -579,12 +590,12 @@ class SoundboardEngine:
         self.load_from_config()
 
     def load_from_config(self) -> None:
-        raw = self.config.get("soundboard_samples", [])
+        raw = self.config.get(self.config_key, [])
         with self._lock:
             self.samples = [dict(item) for item in raw if isinstance(item, dict) and item.get("path")]
 
     def _save_to_config(self) -> None:
-        self.config.set("soundboard_samples", [dict(s) for s in self.samples])
+        self.config.set(self.config_key, [dict(s) for s in self.samples])
 
     def _decode_file(self, path: str) -> Optional[np.ndarray]:
         if path in self._cache:
@@ -678,6 +689,7 @@ class AudioEngine:
     def __init__(self, config):
         self.config = config
         self.player = TrackPlayer(on_track_end=self._on_track_ended, on_error=self._on_player_error)
+        self.player.auto_normalize = bool(self.config.get("auto_normalize", True))
         self.player.set_fade(
             self.config.get("fade_enabled", True),
             self.config.get("fade_in_ms", 1500),
@@ -687,7 +699,22 @@ class AudioEngine:
         self.mic = MicCapture(device=self.config.get("input_device"))
         self.mic_effects = MicEffectsProcessor(SAMPLE_RATE)
         self.mic_effects.load_settings(self.config.get("mic_effects", {}))
+
+        # Grabación en vivo (Aircheck)
+        self.is_recording: bool = False
+        self._record_file: Optional[sf.SoundFile] = None
+        self._record_lock = threading.Lock()
+
+        # Vúmetro (niveles en dB)
+        self.mic_level_db: float = -60.0
+        self.music_level_db: float = -60.0
+        self.master_level_db: float = -60.0
+
+        # Historial de emisión y Auto-DJ
+        self.broadcast_history: List[str] = []
+        self._autodj_counter: int = 0
         self.soundboard = SoundboardEngine(self.config)
+        self.pisadores = SoundboardEngine(self.config, config_key="pisadores_samples")
         self.encoder = Mp3Encoder(bitrate=int(self.config.get("icecast_bitrate", 128)))
         self.broadcaster = BroadcastManager(self.config, on_disconnect=self._on_broadcaster_disconnect)
 
@@ -794,6 +821,8 @@ class AudioEngine:
         music_chunk = self.player.read_chunk(num_frames)
         tandas_chunk = self.tandas_player.read_chunk(num_frames)
         sb_chunk = self.soundboard.read_chunk(num_frames)
+        pisadores_chunk = self.pisadores.read_chunk(num_frames)
+        pisador_active = bool(self.pisadores._active_voices)
         mic_chunk = self.mic.read_chunk(num_frames)
         if self.mic.is_mic_open:
             mic_chunk = self.mic_effects.process(mic_chunk)
@@ -801,7 +830,7 @@ class AudioEngine:
         # 2. Calcular atenuación automática suave (Karaoke o Ducking)
         if self.karaoke_enabled:
             target_duck = self.karaoke_level
-        elif self.mic.is_mic_open and self.ducking_enabled:
+        elif (self.mic.is_mic_open and self.ducking_enabled) or pisador_active:
             target_duck = self.ducking_level
         else:
             target_duck = 1.0
@@ -816,9 +845,24 @@ class AudioEngine:
             (music_chunk * effective_music_gain)
             + (tandas_chunk * effective_tandas_gain)
             + (sb_chunk * self.soundboard_volume)
+            + (pisadores_chunk * self.soundboard_volume)
             + (mic_chunk * effective_mic_gain)
         )
         broadcast_mix = np.clip(broadcast_mix, -1.0, 1.0)
+
+        # Actualizar niveles de Vúmetro (dB)
+        self.music_level_db = float(20.0 * np.log10(np.max(np.abs(music_chunk)) + 1e-6))
+        self.mic_level_db = float(20.0 * np.log10(np.max(np.abs(mic_chunk)) + 1e-6))
+        self.master_level_db = float(20.0 * np.log10(np.max(np.abs(broadcast_mix)) + 1e-6))
+
+        # Grabar mezcla final si la grabación está activa
+        if self.is_recording:
+            with self._record_lock:
+                if self._record_file is not None:
+                    try:
+                        self._record_file.write(broadcast_mix)
+                    except Exception:
+                        pass
 
         # 4. Encolar para codificación MP3 desacoplada si hay emisión activa
         if self.broadcaster.is_broadcasting():
@@ -838,6 +882,7 @@ class AudioEngine:
                 music_chunk * self.music_volume
                 + tandas_chunk * self.tandas_volume
                 + sb_chunk * self.soundboard_volume
+                + pisadores_chunk * self.soundboard_volume
                 + mic_chunk * self.mic_volume
             )
         else:
@@ -845,6 +890,7 @@ class AudioEngine:
                 music_chunk * self.music_volume
                 + tandas_chunk * self.tandas_volume
                 + sb_chunk * self.soundboard_volume
+                + pisadores_chunk * self.soundboard_volume
             )
 
         monitor_mix = np.clip(monitor_raw * self.monitor_volume, -1.0, 1.0)
@@ -877,11 +923,49 @@ class AudioEngine:
 
     def _on_track_ended(self) -> None:
         """Disparado al terminar una canción."""
+        if 0 <= self.player.current_index < len(self.player.playlist):
+            track_name = os.path.basename(self.player.playlist[self.player.current_index])
+            self.log_history(f"Música: {track_name}")
+        if self.config.get("autodj_enabled", False) and self.tandas_player.playlist:
+            self._autodj_counter += 1
+            every_n = max(1, int(self.config.get("autodj_every_n", 3)))
+            if self._autodj_counter >= every_n:
+                self._autodj_counter = 0
+                self.tandas_player.play()
         if self.on_track_change:
             try:
                 self.on_track_change()
             except Exception:
                 pass
+
+    def log_history(self, entry: str) -> None:
+        from datetime import datetime
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.broadcast_history.append(f"[{ts}] {entry}")
+
+    def start_recording(self, filepath: str) -> bool:
+        with self._record_lock:
+            if self.is_recording:
+                return True
+            try:
+                self._record_file = sf.SoundFile(filepath, mode="w", samplerate=SAMPLE_RATE, channels=2, subtype="PCM_16")
+                self.is_recording = True
+                return True
+            except Exception as e:
+                print(f"Error al iniciar grabación: {e}")
+                self._record_file = None
+                self.is_recording = False
+                return False
+
+    def stop_recording(self) -> None:
+        with self._record_lock:
+            self.is_recording = False
+            if self._record_file is not None:
+                try:
+                    self._record_file.close()
+                except Exception:
+                    pass
+                self._record_file = None
 
     def _on_player_error(self, message: str) -> None:
         """Disparado ante un error de lectura de archivo."""
