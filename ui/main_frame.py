@@ -16,6 +16,8 @@ from .devices_dialog import DevicesDialog
 from .help_dialog import HelpDialog
 from .playlist_panel import PlaylistPanel
 from .mic_effects_dialog import MicEffectsDialog
+from .events_dialog import EventsDialog
+from ..event_manager import EventManager
 from .soundboard_panel import SoundboardPanel
 
 
@@ -41,6 +43,7 @@ ID_VOL_MON_UP = 2018
 ID_VOL_MON_DOWN = 2019
 ID_SHARE_URL = 2020
 ID_MIC_EFFECTS = 2021
+ID_EVENTS = 2022
 ID_KARAOKE = 2022
 ID_EXPORT_PROFILE = 2023
 ID_IMPORT_PROFILE = 2024
@@ -71,6 +74,12 @@ class MainFrame(wx.Frame):
 
         # Iniciar motor de audio
         self.engine.start()
+        self.event_manager = EventManager(
+            self.engine,
+            self.config,
+            on_event_triggered=self._on_scheduled_event,
+        )
+        self.event_manager.start()
 
         # Cargar listas previas si existen
         self.music_panel.load_saved_playlist()
@@ -302,6 +311,7 @@ class MainFrame(wx.Frame):
         menu_stream.Append(ID_DUCKING, "A&tenuación automática de música (Ducking)\tCtrl+D", "Alterna la atenuación de música al hablar")
         menu_stream.AppendSeparator()
         menu_stream.Append(ID_CONFIG_SERVER, "&Configuración del Servidor de Transmisión...\tF2", "Configura Servidor Local o Icecast")
+        menu_stream.Append(ID_EVENTS, "Gestor de &Eventos...\tF4", "Programa eventos automáticos por horario")
         menubar.Append(menu_stream, "&Emisión")
 
         # Menú Audio
@@ -329,6 +339,7 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self.OnToggleMic, id=ID_MIC)
         self.Bind(wx.EVT_MENU, self.OnToggleDucking, id=ID_DUCKING)
         self.Bind(wx.EVT_MENU, self.OnConfigServer, id=ID_CONFIG_SERVER)
+        self.Bind(wx.EVT_MENU, self.OnEvents, id=ID_EVENTS)
         self.Bind(wx.EVT_MENU, self.OnConfigDevices, id=ID_CONFIG_DEVICES)
         self.Bind(wx.EVT_MENU, self.OnAddFiles, id=ID_ADD_FILES)
         self.Bind(wx.EVT_MENU, self.OnClearList, id=ID_CLEAR_LIST)
@@ -531,6 +542,15 @@ class MainFrame(wx.Frame):
         with MicEffectsDialog(self, self.engine, self.config) as dlg:
             dlg.ShowModal()
 
+    def OnEvents(self, event=None):
+        """Abre el Gestor de Eventos Programados."""
+        with EventsDialog(self, self.event_manager, self.config) as dlg:
+            dlg.ShowModal()
+
+    def _on_scheduled_event(self, ev):
+        """Notifica en la UI cuando se dispara un evento programado."""
+        wx.CallAfter(self.speaker.announce, f"Evento programado: {ev.get('name', '')}")
+
     def OnToggleMic(self, event):
         """Abre o silencia el micrófono con confirmación sonora."""
         is_open = self.engine.toggle_mic()
@@ -731,6 +751,8 @@ class MainFrame(wx.Frame):
             self.statusbar.SetStatusText(text, 0)
 
     def OnClose(self, event):
+        if hasattr(self, "event_manager"):
+            self.event_manager.stop()
         """Cierre limpio de recursos de audio y guardado final."""
         if self.timer.IsRunning():
             self.timer.Stop()

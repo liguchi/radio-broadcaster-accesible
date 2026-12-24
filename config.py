@@ -85,6 +85,8 @@ class AppConfig:
         # Botonera de efectos / samples
         "soundboard_volume": 90,
         "soundboard_samples": [],  # Lista de dicts: {"name": str, "path": str, "shortcut": str}
+        # Gestor de eventos programados
+        "scheduled_events": [],
     }
 
     def __init__(self, filename: str = "radio_config.json"):
