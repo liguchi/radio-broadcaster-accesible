@@ -19,6 +19,11 @@ class MicEffectsProcessor:
         self.gain_enabled: bool = False
         self.gain_db: float = 0.0              # -12 a +24 dB
 
+        self.gate_enabled: bool = False
+        self.gate_threshold_db: float = -45.0  # -80 a -10 dB
+        self.gate_release_ms: float = 150.0    # 20 a 500 ms
+        self._gate_gain: float = 1.0
+
         self.eq_enabled: bool = False
         self.eq_low_db: float = 0.0    # -12 a +12 dB
         self.eq_mid_db: float = 0.0    # -12 a +12 dB
@@ -73,6 +78,10 @@ class MicEffectsProcessor:
             self.gain_enabled = bool(cfg.get("gain_enabled", False))
             self.gain_db = float(np.clip(cfg.get("gain_db", 0.0), -12.0, 24.0))
 
+            self.gate_enabled = bool(cfg.get("gate_enabled", False))
+            self.gate_threshold_db = float(np.clip(cfg.get("gate_threshold_db", -45.0), -80.0, -10.0))
+            self.gate_release_ms = float(np.clip(cfg.get("gate_release_ms", 150.0), 20.0, 500.0))
+
             self.eq_enabled = bool(cfg.get("eq_enabled", False))
             self.eq_low_db = float(cfg.get("eq_low_db", 0.0))
             self.eq_mid_db = float(cfg.get("eq_mid_db", 0.0))
@@ -101,6 +110,9 @@ class MicEffectsProcessor:
             return {
                 "gain_enabled": self.gain_enabled,
                 "gain_db": self.gain_db,
+                "gate_enabled": self.gate_enabled,
+                "gate_threshold_db": self.gate_threshold_db,
+                "gate_release_ms": self.gate_release_ms,
                 "eq_enabled": self.eq_enabled,
                 "eq_low_db": self.eq_low_db,
                 "eq_mid_db": self.eq_mid_db,
@@ -128,6 +140,7 @@ class MicEffectsProcessor:
         with self._lock:
             if not (
                 self.gain_enabled
+                or self.gate_enabled
                 or self.eq_enabled
                 or self.comp_enabled
                 or self.delay_enabled
@@ -140,6 +153,9 @@ class MicEffectsProcessor:
 
             if self.gain_enabled:
                 out *= 10.0 ** (self.gain_db / 20.0)
+
+            if self.gate_enabled:
+                out = self._apply_noise_gate(out)
 
             if self.eq_enabled:
                 out = self._apply_eq(out)
@@ -269,6 +285,32 @@ class MicEffectsProcessor:
 
         self._dly_pos = pos
         return data * (1.0 - mix) + wet * mix
+
+    def _apply_noise_gate(self, data: np.ndarray) -> np.ndarray:
+        """Puerta de ruido (Noise Gate) con ataque rápido y release suave."""
+        rms = float(np.sqrt(np.mean(data * data) + 1e-12))
+        db = 20.0 * np.log10(rms + 1e-12)
+        target_gain = 1.0 if db >= self.gate_threshold_db else 0.0
+
+        num_frames = len(data)
+        if target_gain > self._gate_gain:
+            # Ataque rápido (aprox 5 ms) para no cortar el inicio de la voz
+            step = num_frames / max(1.0, self.sample_rate * 0.005)
+            new_gain = min(1.0, self._gate_gain + step)
+        else:
+            # Release suave según gate_release_ms
+            rel_sec = max(0.02, self.gate_release_ms / 1000.0)
+            step = num_frames / max(1.0, self.sample_rate * rel_sec)
+            new_gain = max(0.0, self._gate_gain - step)
+
+        if new_gain == self._gate_gain:
+            if new_gain == 0.0:
+                return np.zeros_like(data)
+            return data * new_gain
+
+        envelope = np.linspace(self._gate_gain, new_gain, num_frames, dtype=np.float32)
+        self._gate_gain = new_gain
+        return data * envelope[:, np.newaxis]
 
     def _apply_limiter(self, data: np.ndarray) -> np.ndarray:
         """Limitador de picos con ataque ultrarrápido para evitar saturación."""

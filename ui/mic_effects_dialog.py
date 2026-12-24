@@ -45,6 +45,32 @@ class MicEffectsDialog(wx.Dialog):
         main_sizer.Add(sizer_gain, 0, wx.EXPAND | wx.ALL, 8)
 
         # -------------------------------------------------------------
+        # 0.5. Puerta de Ruido (Noise Gate)
+        # -------------------------------------------------------------
+        box_gate = wx.StaticBox(panel, label="Puerta de &Ruido (Noise Gate)")
+        sizer_gate = wx.StaticBoxSizer(box_gate, wx.VERTICAL)
+
+        self.chk_gate = wx.CheckBox(box_gate, label="Activar &Noise Gate")
+        self.chk_gate.SetValue(self.effects.gate_enabled)
+        setup_accessible_control(
+            self.chk_gate,
+            "Activar Noise Gate",
+            "Silencia el micrófono cuando el nivel está por debajo del umbral para eliminar ruido de fondo.",
+        )
+        sizer_gate.Add(self.chk_gate, 0, wx.ALL, 5)
+
+        grid_gate = wx.FlexGridSizer(2, 3, 5, 8)
+        grid_gate.AddGrowableCol(1, 1)
+        self.sld_gate_thresh, self.lbl_gate_thresh = self._add_slider_row(
+            box_gate, grid_gate, "Umbral (dB):", -80, -10, int(round(self.effects.gate_threshold_db)), "dB"
+        )
+        self.sld_gate_rel, self.lbl_gate_rel = self._add_slider_row(
+            box_gate, grid_gate, "Release (ms):", 20, 500, int(round(self.effects.gate_release_ms)), "ms"
+        )
+        sizer_gate.Add(grid_gate, 0, wx.EXPAND | wx.ALL, 5)
+        main_sizer.Add(sizer_gate, 0, wx.EXPAND | wx.ALL, 8)
+
+        # -------------------------------------------------------------
         # 1. Ecualizador de 3 Bandas
         # -------------------------------------------------------------
         box_eq = wx.StaticBox(panel, label="&Ecualizador de 3 Bandas")
@@ -177,10 +203,11 @@ class MicEffectsDialog(wx.Dialog):
         panel.SetSizer(main_sizer)
 
         # Eventos en tiempo real
-        for chk in (self.chk_gain, self.chk_eq, self.chk_comp, self.chk_dly, self.chk_rev, self.chk_lim):
+        for chk in (self.chk_gain, self.chk_gate, self.chk_eq, self.chk_comp, self.chk_dly, self.chk_rev, self.chk_lim):
             chk.Bind(wx.EVT_CHECKBOX, self._on_change)
         for sld in (
             self.sld_gain_db,
+            self.sld_gate_thresh, self.sld_gate_rel,
             self.sld_eq_low, self.sld_eq_mid, self.sld_eq_high,
             self.sld_comp_thresh, self.sld_comp_ratio, self.sld_comp_makeup,
             self.sld_dly_time, self.sld_dly_fb, self.sld_dly_mix,
@@ -206,6 +233,9 @@ class MicEffectsDialog(wx.Dialog):
         cfg = {
             "gain_enabled": self.chk_gain.GetValue(),
             "gain_db": float(self.sld_gain_db.GetValue()),
+            "gate_enabled": self.chk_gate.GetValue(),
+            "gate_threshold_db": float(self.sld_gate_thresh.GetValue()),
+            "gate_release_ms": float(self.sld_gate_rel.GetValue()),
             "eq_enabled": self.chk_eq.GetValue(),
             "eq_low_db": float(self.sld_eq_low.GetValue()),
             "eq_mid_db": float(self.sld_eq_mid.GetValue()),
@@ -228,6 +258,8 @@ class MicEffectsDialog(wx.Dialog):
         self.config.set("mic_effects", cfg)
 
         self.lbl_gain_db.SetLabel(f"{self.sld_gain_db.GetValue()}dB")
+        self.lbl_gate_thresh.SetLabel(f"{self.sld_gate_thresh.GetValue()}dB")
+        self.lbl_gate_rel.SetLabel(f"{self.sld_gate_rel.GetValue()}ms")
         self.lbl_eq_low.SetLabel(f"{self.sld_eq_low.GetValue()}dB")
         self.lbl_eq_mid.SetLabel(f"{self.sld_eq_mid.GetValue()}dB")
         self.lbl_eq_high.SetLabel(f"{self.sld_eq_high.GetValue()}dB")
@@ -247,6 +279,9 @@ class MicEffectsDialog(wx.Dialog):
     def _on_reset(self, event):
         self.chk_gain.SetValue(False)
         self.sld_gain_db.SetValue(0)
+        self.chk_gate.SetValue(False)
+        self.sld_gate_thresh.SetValue(-45)
+        self.sld_gate_rel.SetValue(150)
         self.chk_eq.SetValue(False)
         self.sld_eq_low.SetValue(0)
         self.sld_eq_mid.SetValue(0)

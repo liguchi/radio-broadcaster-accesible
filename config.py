@@ -61,6 +61,9 @@ class AppConfig:
         "mic_effects": {
             "gain_enabled": False,
             "gain_db": 0.0,
+            "gate_enabled": False,
+            "gate_threshold_db": -45.0,
+            "gate_release_ms": 150.0,
             "eq_enabled": False,
             "eq_low_db": 0.0,
             "eq_mid_db": 0.0,
