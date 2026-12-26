@@ -153,7 +153,17 @@ class SoundboardPanel(wx.Panel):
         row_btns.Add(self.btn_stop_all, 0, wx.RIGHT, 12)
         row_btns.Add(self.btn_add, 0, wx.RIGHT, 6)
         row_btns.Add(self.btn_shortcut, 0, wx.RIGHT, 6)
-        row_btns.Add(self.btn_remove, 0)
+        row_btns.Add(self.btn_remove, 0, wx.RIGHT, 12)
+
+        lbl_vol = wx.StaticText(self, label="Volumen:")
+        init_vol = int(self.config.get("soundboard_volume", 90))
+        self.slider_vol = wx.Slider(self, value=init_vol, minValue=0, maxValue=100, size=(110, -1), style=wx.SL_HORIZONTAL)
+        setup_accessible_control(self.slider_vol, "Volumen de botonera", "Ajusta el volumen de los efectos de la botonera.")
+        self.lbl_vol_val = wx.StaticText(self, label=f"{init_vol}%", size=(38, -1))
+
+        row_btns.Add(lbl_vol, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        row_btns.Add(self.slider_vol, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        row_btns.Add(self.lbl_vol_val, 0, wx.ALIGN_CENTER_VERTICAL)
         sizer.Add(row_btns, 0, wx.EXPAND | wx.ALL, 5)
 
         self.SetSizer(sizer)
@@ -163,7 +173,18 @@ class SoundboardPanel(wx.Panel):
         self.btn_add.Bind(wx.EVT_BUTTON, self.OnAdd)
         self.btn_shortcut.Bind(wx.EVT_BUTTON, self.OnAssignShortcut)
         self.btn_remove.Bind(wx.EVT_BUTTON, self.OnRemove)
+        self.slider_vol.Bind(wx.EVT_SLIDER, self.OnVolumeChange)
         self.list_ctrl.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.OnPlay)
+
+    def OnVolumeChange(self, event):
+        val = self.slider_vol.GetValue()
+        self.engine.set_soundboard_volume(val)
+        self.lbl_vol_val.SetLabel(f"{val}%")
+
+    def refresh_volume(self):
+        val = int(self.config.get("soundboard_volume", 90))
+        self.slider_vol.SetValue(val)
+        self.lbl_vol_val.SetLabel(f"{val}%")
 
     def refresh_list(self):
         self.list_ctrl.DeleteAllItems()

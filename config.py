@@ -45,6 +45,11 @@ class AppConfig:
         # Modo de reproducción de música ("loop_all", "repeat_one", "shuffle", "stop_after")
         "playback_mode": "loop_all",
         "tandas_playback_mode": "stop_after",
+        "crossfade_enabled": False,
+        "crossfade_seconds": 3,
+        "auto_tanda_enabled": False,
+        "auto_tanda_every_n_tracks": 3,
+        "recordings_dir": "",
         # Fade In / Fade Out del reproductor de música
         "fade_enabled": True,
         "fade_in_ms": 1500,
@@ -92,6 +97,12 @@ class AppConfig:
         "record_folder": "",
         "autodj_enabled": False,
         "autodj_every_n": 3,
+        # Detector de silencios, EQ Master y Control Remoto Web
+        "silence_detector_enabled": False,
+        "silence_threshold_sec": 5,
+        "master_eq_enabled": False,
+        "web_remote_enabled": False,
+        "web_remote_port": 8085,
         # Gestor de eventos programados
         "scheduled_events": [],
     }

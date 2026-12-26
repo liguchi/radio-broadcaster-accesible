@@ -56,6 +56,15 @@ class TrackPlayer:
         self._fade_step_per_frame: float = 0.0
         self.auto_normalize: bool = False
         self._agc_gain: float = 1.0
+        self.queued_index: Optional[int] = None
+
+    def queue_track(self, index: int) -> bool:
+        """Marca una pista para reproducirse a continuación."""
+        with self._lock:
+            if 0 <= index < len(self.playlist):
+                self.queued_index = index
+                return True
+            return False
 
     def set_fade(self, enabled: bool, fade_in_ms: Optional[int] = None, fade_out_ms: Optional[int] = None) -> None:
         """Configura el fade in y fade out del reproductor."""
@@ -198,7 +207,10 @@ class TrackPlayer:
             if not self.playlist:
                 return False
 
-            if self.playback_mode == "shuffle":
+            if self.queued_index is not None and 0 <= self.queued_index < len(self.playlist):
+                self.current_index = self.queued_index
+                self.queued_index = None
+            elif self.playback_mode == "shuffle":
                 if len(self.playlist) > 1:
                     new_idx = self.current_index
                     while new_idx == self.current_index:
@@ -713,6 +725,13 @@ class AudioEngine:
         # Historial de emisión y Auto-DJ
         self.broadcast_history: List[str] = []
         self._autodj_counter: int = 0
+
+        # EQ Master y Detector de Silencios
+        self.master_eq = MicEffectsProcessor(SAMPLE_RATE)
+        self.master_eq.eq_enabled = bool(self.config.get("master_eq_enabled", False))
+        self.master_eq.eq_low_db = 2.0
+        self.master_eq.eq_high_db = 2.0
+        self._silent_frames: int = 0
         self.soundboard = SoundboardEngine(self.config)
         self.pisadores = SoundboardEngine(self.config, config_key="pisadores_samples")
         self.encoder = Mp3Encoder(bitrate=int(self.config.get("icecast_bitrate", 128)))
@@ -849,11 +868,25 @@ class AudioEngine:
             + (mic_chunk * effective_mic_gain)
         )
         broadcast_mix = np.clip(broadcast_mix, -1.0, 1.0)
+        if self.master_eq.eq_enabled:
+            broadcast_mix = self.master_eq.process(broadcast_mix)
 
         # Actualizar niveles de Vúmetro (dB)
         self.music_level_db = float(20.0 * np.log10(np.max(np.abs(music_chunk)) + 1e-6))
         self.mic_level_db = float(20.0 * np.log10(np.max(np.abs(mic_chunk)) + 1e-6))
         self.master_level_db = float(20.0 * np.log10(np.max(np.abs(broadcast_mix)) + 1e-6))
+
+        # Detector de silencios al aire
+        if self.is_broadcasting and self.config.get("silence_detector_enabled", False):
+            if self.master_level_db < -50.0:
+                self._silent_frames += num_frames
+                thresh_frames = int(SAMPLE_RATE * max(2, int(self.config.get("silence_threshold_sec", 5))))
+                if self._silent_frames >= thresh_frames:
+                    self._silent_frames = 0
+                    if self.player.playlist:
+                        threading.Thread(target=self.player.next_track, daemon=True).start()
+            else:
+                self._silent_frames = 0
 
         # Grabar mezcla final si la grabación está activa
         if self.is_recording:

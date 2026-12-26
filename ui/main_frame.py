@@ -18,6 +18,7 @@ from .playlist_panel import PlaylistPanel
 from .mic_effects_dialog import MicEffectsDialog
 from .events_dialog import EventsDialog
 from ..event_manager import EventManager
+from ..web_remote import WebRemoteServer
 from .soundboard_panel import SoundboardPanel
 
 
@@ -47,13 +48,20 @@ ID_EVENTS = 2022
 ID_RECORD = 2023
 ID_HISTORY = 2024
 ID_AUTODJ = 2025
+ID_CHECK_LEVELS = 2026
 ID_NORMALIZE = 2026
 ID_SCENE_LIVE = 2027
 ID_SCENE_MUSIC = 2028
 ID_SCENE_INTERVIEW = 2029
+ID_SILENCE_DET = 2030
+ID_WEB_REMOTE = 2031
+ID_SPEAK_TIME = 2032
+ID_MASTER_EQ = 2033
+ID_QUEUE_NEXT = 2034
 ID_KARAOKE = 2022
 ID_EXPORT_PROFILE = 2023
 ID_IMPORT_PROFILE = 2024
+ID_SOUNDBOARD_STOP_ALL = 2025
 ID_SOUNDBOARD_BASE = 3000
 ID_PISADORES_BASE = 4000
 
@@ -88,6 +96,9 @@ class MainFrame(wx.Frame):
             on_event_triggered=self._on_scheduled_event,
         )
         self.event_manager.start()
+        self.web_remote = WebRemoteServer(self.engine, port=int(self.config.get("web_remote_port", 8085)))
+        if self.config.get("web_remote_enabled", False):
+            self.web_remote.start()
 
         # Cargar listas previas si existen
         self.music_panel.load_saved_playlist()
@@ -337,6 +348,13 @@ class MainFrame(wx.Frame):
         self.menu_item_autodj = menu_stream.AppendCheckItem(ID_AUTODJ, "Modo &Auto-DJ (Tanda cada 3 canciones)", "Inserta una tanda automáticamente cada N canciones")
         self.menu_item_autodj.Check(bool(self.config.get("autodj_enabled", False)))
         menu_stream.Append(ID_HISTORY, "Ver &Historial de Emisión...", "Muestra el registro de pistas emitidas")
+        menu_stream.Append(ID_CHECK_LEVELS, "Consultar &Niveles de Audio (Vúmetro)\tCtrl+L", "Anuncia por voz los niveles actuales en dB")
+        self.menu_item_silence = menu_stream.AppendCheckItem(ID_SILENCE_DET, "Detector de &Silencios (5s)", "Avanza de pista si detecta silencio prolongado al aire")
+        self.menu_item_silence.Check(bool(self.config.get("silence_detector_enabled", False)))
+        self.menu_item_web = menu_stream.AppendCheckItem(ID_WEB_REMOTE, "Control Remoto &Web (Puerto 8085)", "Habilita el control remoto desde el navegador en red local")
+        self.menu_item_web.Check(bool(self.config.get("web_remote_enabled", False)))
+        menu_stream.Append(ID_SPEAK_TIME, "Anunciar &Hora Actual\tF9", "Lee la hora actual por voz")
+        menu_stream.Append(ID_QUEUE_NEXT, "Marcar Pista Seleccionada como &Siguiente (Cue)", "Pone la pista seleccionada como próxima en sonar")
         menubar.Append(menu_stream, "&Emisión")
 
         # Menú Audio
@@ -345,6 +363,8 @@ class MainFrame(wx.Frame):
         menu_audio.AppendSeparator()
         self.menu_item_norm = menu_audio.AppendCheckItem(ID_NORMALIZE, "&Normalización Automática de Pistas (AGC)", "Nivela el volumen entre canciones")
         self.menu_item_norm.Check(bool(self.config.get("auto_normalize", True)))
+        self.menu_item_master_eq = menu_audio.AppendCheckItem(ID_MASTER_EQ, "Ecualizador &Master (Realce)", "Aplica realce de graves y agudos a la salida master")
+        self.menu_item_master_eq.Check(bool(self.config.get("master_eq_enabled", False)))
         menu_audio.AppendSeparator()
         menu_audio.Append(ID_SCENE_LIVE, "Escena Rápida: &Programa en Vivo", "Activa ducking y desactiva karaoke")
         menu_audio.Append(ID_SCENE_MUSIC, "Escena Rápida: &Música Continua", "Activa Auto-DJ y desactiva micrófono")
@@ -375,16 +395,24 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self.OnToggleRecord, id=ID_RECORD)
         self.Bind(wx.EVT_MENU, self.OnToggleAutoDJ, id=ID_AUTODJ)
         self.Bind(wx.EVT_MENU, self.OnShowHistory, id=ID_HISTORY)
+        self.Bind(wx.EVT_MENU, self.OnCheckLevels, id=ID_CHECK_LEVELS)
         self.Bind(wx.EVT_MENU, self.OnToggleNormalize, id=ID_NORMALIZE)
         self.Bind(wx.EVT_MENU, lambda e: self.ApplyScene("live"), id=ID_SCENE_LIVE)
         self.Bind(wx.EVT_MENU, lambda e: self.ApplyScene("music"), id=ID_SCENE_MUSIC)
         self.Bind(wx.EVT_MENU, lambda e: self.ApplyScene("interview"), id=ID_SCENE_INTERVIEW)
+        self.Bind(wx.EVT_MENU, self.OnToggleSilenceDetector, id=ID_SILENCE_DET)
+        self.Bind(wx.EVT_MENU, self.OnToggleWebRemote, id=ID_WEB_REMOTE)
+        self.Bind(wx.EVT_MENU, self.OnSpeakTime, id=ID_SPEAK_TIME)
+        self.Bind(wx.EVT_MENU, self.OnToggleMasterEQ, id=ID_MASTER_EQ)
+        self.Bind(wx.EVT_MENU, self.OnQueueNext, id=ID_QUEUE_NEXT)
         self.Bind(wx.EVT_MENU, self.OnConfigDevices, id=ID_CONFIG_DEVICES)
         self.Bind(wx.EVT_MENU, self.OnAddFiles, id=ID_ADD_FILES)
         self.Bind(wx.EVT_MENU, self.OnClearList, id=ID_CLEAR_LIST)
         self.Bind(wx.EVT_MENU, self.OnHelp, id=ID_HELP_SHORTCUTS)
         self.Bind(wx.EVT_MENU, self.OnExportProfile, id=ID_EXPORT_PROFILE)
         self.Bind(wx.EVT_MENU, self.OnImportProfile, id=ID_IMPORT_PROFILE)
+        self.Bind(wx.EVT_MENU, lambda e: self.engine.soundboard.stop_all(), id=ID_SOUNDBOARD_STOP_ALL)
+        self.Bind(wx.EVT_MENU, self._on_soundboard_shortcut, id=ID_SOUNDBOARD_BASE, id2=ID_SOUNDBOARD_BASE + 200)
         self.Bind(wx.EVT_MENU, lambda e: self.Close(), item_exit)
         self.Bind(wx.EVT_MENU, self.OnAbout, item_about)
 
@@ -411,24 +439,26 @@ class MainFrame(wx.Frame):
             wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('O'), ID_ADD_FILES),
             wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('D'), ID_DUCKING),
             wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('K'), ID_KARAOKE),
+            wx.AcceleratorEntry(wx.ACCEL_CTRL, ord('L'), ID_CHECK_LEVELS),
             wx.AcceleratorEntry(wx.ACCEL_CTRL, wx.WXK_UP, ID_VOL_MUSIC_UP),
             wx.AcceleratorEntry(wx.ACCEL_CTRL, wx.WXK_DOWN, ID_VOL_MUSIC_DOWN),
             wx.AcceleratorEntry(wx.ACCEL_ALT, wx.WXK_UP, ID_VOL_MIC_UP),
             wx.AcceleratorEntry(wx.ACCEL_ALT, wx.WXK_DOWN, ID_VOL_MIC_DOWN),
             wx.AcceleratorEntry(wx.ACCEL_SHIFT, wx.WXK_UP, ID_VOL_MON_UP),
             wx.AcceleratorEntry(wx.ACCEL_SHIFT, wx.WXK_DOWN, ID_VOL_MON_DOWN),
+            wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_F12, ID_SOUNDBOARD_STOP_ALL),
         ]
 
         # Atajos dinámicos de la botonera de efectos
         for idx, sample in enumerate(self.engine.soundboard.samples):
+            if idx > 200:
+                break
             sc = (sample.get("shortcut") or "").strip()
             if not sc:
                 continue
             entry = self._parse_shortcut(sc, ID_SOUNDBOARD_BASE + idx)
             if entry is not None:
                 entries.append(entry)
-                cmd_id = ID_SOUNDBOARD_BASE + idx
-                self.Bind(wx.EVT_MENU, lambda e, i=idx: self.engine.soundboard.play_sample(i), id=cmd_id)
 
         for idx, sample in enumerate(self.engine.pisadores.samples):
             sc = sample.get("shortcut", "")
@@ -442,6 +472,10 @@ class MainFrame(wx.Frame):
 
         accel = wx.AcceleratorTable(entries)
         self.SetAcceleratorTable(accel)
+
+    def _on_soundboard_shortcut(self, event):
+        idx = event.GetId() - ID_SOUNDBOARD_BASE
+        self.engine.soundboard.play_sample(idx)
 
     @staticmethod
     def _parse_shortcut(shortcut: str, cmd_id: int) -> Optional[wx.AcceleratorEntry]:
@@ -568,7 +602,12 @@ class MainFrame(wx.Frame):
                     self.chk_ducking.SetValue(bool(self.config.get("ducking_enabled", True)))
                     self.chk_mon_mic.SetValue(bool(self.config.get("monitor_mic", False)))
                     self.chk_karaoke.SetValue(bool(self.config.get("karaoke_enabled", False)))
+                    self.slider_music.SetValue(int(self.config.get("music_volume", 80)))
+                    self.slider_tandas.SetValue(int(self.config.get("tandas_volume", 80)))
+                    self.slider_mic.SetValue(int(self.config.get("mic_volume", 100)))
+                    self.slider_mon.SetValue(int(self.config.get("monitor_volume", 80)))
                     self.soundboard_panel.refresh_list()
+                    self.soundboard_panel.refresh_volume()
                     self.SetupAccelerators()
 
                     self.speaker.announce("Perfil de configuración importado y aplicado correctamente", interrupt=True)
@@ -632,6 +671,17 @@ class MainFrame(wx.Frame):
         estado = "activada" if enabled else "desactivada"
         self.speaker.announce(f"Normalización automática {estado}", interrupt=True)
 
+    def OnCheckLevels(self, event=None):
+        """Anuncia por voz los niveles actuales de micrófono, música y salida maestra en dB."""
+        mic_db = round(self.engine.mic_level_db, 1)
+        mus_db = round(self.engine.music_level_db, 1)
+        mst_db = round(self.engine.master_level_db, 1)
+        clip_msg = " ¡Atención, posible saturación!" if mst_db > -0.5 else " sin saturación"
+        self.speaker.announce(
+            f"Niveles: Micrófono {mic_db} dB, Música {mus_db} dB, Salida Maestra {mst_db} dB,{clip_msg}",
+            interrupt=True,
+        )
+
     def OnShowHistory(self, event=None):
         history = "\n".join(self.engine.broadcast_history) if self.engine.broadcast_history else "No hay registros de emisión aún."
         dlg = wx.MessageDialog(self, history, "Historial de Emisión", wx.OK | wx.ICON_INFORMATION)
@@ -654,6 +704,42 @@ class MainFrame(wx.Frame):
             self.engine.player.auto_normalize = True
             self.menu_item_norm.Check(True)
             self.speaker.announce("Escena Entrevista activada", interrupt=True)
+
+    def OnToggleSilenceDetector(self, event=None):
+        enabled = self.menu_item_silence.IsChecked()
+        self.config.set("silence_detector_enabled", enabled)
+        self.speaker.announce(f"Detector de silencios {'activado' if enabled else 'desactivado'}", interrupt=True)
+
+    def OnToggleWebRemote(self, event=None):
+        enabled = self.menu_item_web.IsChecked()
+        self.config.set("web_remote_enabled", enabled)
+        if enabled:
+            if self.web_remote.start():
+                self.speaker.announce(f"Control remoto web iniciado en puerto {self.web_remote.port}", interrupt=True)
+            else:
+                self.menu_item_web.Check(False)
+                self.speaker.announce("No se pudo iniciar el control remoto web", interrupt=True)
+        else:
+            self.web_remote.stop()
+            self.speaker.announce("Control remoto web detenido", interrupt=True)
+
+    def OnSpeakTime(self, event=None):
+        from datetime import datetime
+        now = datetime.now()
+        self.speaker.announce(f"Son las {now.hour} horas y {now.minute} minutos", interrupt=True)
+
+    def OnToggleMasterEQ(self, event=None):
+        enabled = self.menu_item_master_eq.IsChecked()
+        self.engine.master_eq.eq_enabled = enabled
+        self.config.set("master_eq_enabled", enabled)
+        self.speaker.announce(f"Ecualizador master {'activado' if enabled else 'desactivado'}", interrupt=True)
+
+    def OnQueueNext(self, event=None):
+        idx = self.music_panel.listbox.GetSelection()
+        if idx >= 0 and self.engine.player.queue_track(idx):
+            self.speaker.announce("Pista marcada como siguiente", interrupt=True)
+        else:
+            self.speaker.announce("Seleccioná una pista de música primero", interrupt=True)
 
     def _on_scheduled_event(self, ev):
         """Notifica en la UI cuando se dispara un evento programado."""
@@ -861,6 +947,8 @@ class MainFrame(wx.Frame):
     def OnClose(self, event):
         if hasattr(self, "event_manager"):
             self.event_manager.stop()
+        if hasattr(self, "web_remote"):
+            self.web_remote.stop()
         """Cierre limpio de recursos de audio y guardado final."""
         if self.timer.IsRunning():
             self.timer.Stop()

@@ -25,6 +25,17 @@ class MicEffectsDialog(wx.Dialog):
         panel.SetScrollRate(0, 20)
         main_sizer = wx.BoxSizer(wx.VERTICAL)
 
+        # Selector de Presets
+        row_preset = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_preset = wx.StaticText(panel, label="&Preset rápido:")
+        self._preset_names = ["Personalizado", "Radio FM", "Podcast Limpio", "Karaoke con Eco", "Voz Cálida"]
+        self.ch_preset = wx.Choice(panel, choices=self._preset_names)
+        self.ch_preset.SetSelection(0)
+        setup_accessible_control(self.ch_preset, "Preset rápido de efectos", "Aplica una configuración predefinida de efectos.")
+        row_preset.Add(lbl_preset, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row_preset.Add(self.ch_preset, 1, wx.EXPAND)
+        main_sizer.Add(row_preset, 0, wx.EXPAND | wx.ALL, 8)
+
         # -------------------------------------------------------------
         # 0. Ganancia de Entrada (Pre-Gain)
         # -------------------------------------------------------------
@@ -218,6 +229,7 @@ class MicEffectsDialog(wx.Dialog):
 
         btn_reset.Bind(wx.EVT_BUTTON, self._on_reset)
         btn_close.Bind(wx.EVT_BUTTON, self._on_close)
+        self.ch_preset.Bind(wx.EVT_CHOICE, self._on_preset_selected)
 
     def _add_slider_row(self, parent, grid, label, min_v, max_v, val, unit):
         lbl = wx.StaticText(parent, label=label)
@@ -272,6 +284,67 @@ class MicEffectsDialog(wx.Dialog):
         self.lbl_rev_mix.SetLabel(f"{self.sld_rev_mix.GetValue()}%")
         self.lbl_rev_decay.SetLabel(f"{self.sld_rev_decay.GetValue()}%")
         self.lbl_lim_ceil.SetLabel(f"{self.sld_lim_ceil.GetValue()}dB")
+
+    def _on_preset_selected(self, event):
+        name = self.ch_preset.GetStringSelection()
+        presets = {
+            "Radio FM": {
+                "gain_enabled": True, "gain_db": 3,
+                "eq_enabled": True, "eq_low_db": 4, "eq_mid_db": 2, "eq_high_db": 5,
+                "comp_enabled": True, "comp_threshold_db": -20, "comp_ratio": 5, "comp_makeup_db": 6,
+                "delay_enabled": False, "delay_time_ms": 250, "delay_feedback": 35, "delay_mix": 20,
+                "reverb_enabled": False, "reverb_mix": 15, "reverb_decay": 35,
+                "limiter_enabled": True, "limiter_ceiling_db": -1,
+            },
+            "Podcast Limpio": {
+                "gain_enabled": True, "gain_db": 2,
+                "eq_enabled": True, "eq_low_db": -2, "eq_mid_db": 2, "eq_high_db": 3,
+                "comp_enabled": True, "comp_threshold_db": -18, "comp_ratio": 3, "comp_makeup_db": 4,
+                "delay_enabled": False, "delay_time_ms": 250, "delay_feedback": 35, "delay_mix": 20,
+                "reverb_enabled": False, "reverb_mix": 10, "reverb_decay": 30,
+                "limiter_enabled": True, "limiter_ceiling_db": -1,
+            },
+            "Karaoke con Eco": {
+                "gain_enabled": True, "gain_db": 4,
+                "eq_enabled": True, "eq_low_db": 2, "eq_mid_db": 1, "eq_high_db": 4,
+                "comp_enabled": True, "comp_threshold_db": -16, "comp_ratio": 4, "comp_makeup_db": 4,
+                "delay_enabled": True, "delay_time_ms": 280, "delay_feedback": 30, "delay_mix": 22,
+                "reverb_enabled": True, "reverb_mix": 35, "reverb_decay": 55,
+                "limiter_enabled": True, "limiter_ceiling_db": -1,
+            },
+            "Voz Cálida": {
+                "gain_enabled": False, "gain_db": 0,
+                "eq_enabled": True, "eq_low_db": 5, "eq_mid_db": 1, "eq_high_db": -1,
+                "comp_enabled": True, "comp_threshold_db": -18, "comp_ratio": 3, "comp_makeup_db": 3,
+                "delay_enabled": False, "delay_time_ms": 250, "delay_feedback": 35, "delay_mix": 20,
+                "reverb_enabled": True, "reverb_mix": 12, "reverb_decay": 30,
+                "limiter_enabled": True, "limiter_ceiling_db": -1,
+            },
+        }
+        p = presets.get(name)
+        if not p:
+            return
+        self.chk_gain.SetValue(p["gain_enabled"])
+        self.sld_gain_db.SetValue(p["gain_db"])
+        self.chk_eq.SetValue(p["eq_enabled"])
+        self.sld_eq_low.SetValue(p["eq_low_db"])
+        self.sld_eq_mid.SetValue(p["eq_mid_db"])
+        self.sld_eq_high.SetValue(p["eq_high_db"])
+        self.chk_comp.SetValue(p["comp_enabled"])
+        self.sld_comp_thresh.SetValue(p["comp_threshold_db"])
+        self.sld_comp_ratio.SetValue(p["comp_ratio"])
+        self.sld_comp_makeup.SetValue(p["comp_makeup_db"])
+        self.chk_dly.SetValue(p["delay_enabled"])
+        self.sld_dly_time.SetValue(p["delay_time_ms"])
+        self.sld_dly_fb.SetValue(p["delay_feedback"])
+        self.sld_dly_mix.SetValue(p["delay_mix"])
+        self.chk_rev.SetValue(p["reverb_enabled"])
+        self.sld_rev_mix.SetValue(p["reverb_mix"])
+        self.sld_rev_decay.SetValue(p["reverb_decay"])
+        self.chk_lim.SetValue(p["limiter_enabled"])
+        self.sld_lim_ceil.SetValue(p["limiter_ceiling_db"])
+        self._apply_and_save()
+        self.speaker.announce(f"Preset {name} aplicado")
 
     def _on_change(self, event):
         self._apply_and_save()

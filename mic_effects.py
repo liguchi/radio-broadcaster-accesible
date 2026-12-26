@@ -266,7 +266,7 @@ class MicEffectsProcessor:
         return data * (1.0 - mix) + wet * mix
 
     def _apply_delay(self, data: np.ndarray) -> np.ndarray:
-        """Delay estéreo con tiempo en ms, feedback y mezcla."""
+        """Delay estéreo vectorizado con tiempo en ms, feedback y mezcla."""
         n = data.shape[0]
         buf = self._dly_buf
         buf_len = self._dly_buf_len
@@ -274,6 +274,14 @@ class MicEffectsProcessor:
         delay_samples = max(1, min(buf_len - 1, int(self.sample_rate * self.delay_time_ms / 1000.0)))
         fb = self.delay_feedback
         mix = self.delay_mix
+
+        if delay_samples >= n:
+            idx_w = (pos + np.arange(n)) % buf_len
+            idx_r = (pos - delay_samples + np.arange(n)) % buf_len
+            wet = buf[idx_r].copy()
+            buf[idx_w] = data + wet * fb
+            self._dly_pos = (pos + n) % buf_len
+            return data * (1.0 - mix) + wet * mix
 
         wet = np.empty_like(data)
         for i in range(n):
