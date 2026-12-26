@@ -877,7 +877,7 @@ class AudioEngine:
         self.master_level_db = float(20.0 * np.log10(np.max(np.abs(broadcast_mix)) + 1e-6))
 
         # Detector de silencios al aire
-        if self.is_broadcasting and self.config.get("silence_detector_enabled", False):
+        if self.broadcaster.is_broadcasting() and self.config.get("silence_detector_enabled", False):
             if self.master_level_db < -50.0:
                 self._silent_frames += num_frames
                 thresh_frames = int(SAMPLE_RATE * max(2, int(self.config.get("silence_threshold_sec", 5))))
